@@ -1,0 +1,42 @@
+# Vendored canary-rs 0.3.0, patched for Nova. MIT, see LICENSE.md.
+# See VENDOR-NOTE.md for why this fork exists and what changed.
+[package]
+name = "canary-rs"
+version = "0.3.0"
+edition = "2024"
+description = "Rust implementation of NVIDIA Canary ASR/AST using ONNX Runtime"
+readme = "README.md"
+keywords = ["speech-recognition", "asr", "onnx", "onnxruntime", "audio"]
+license = "MIT"
+repository = "https://github.com/mmende/canary-rs"
+
+[lib]
+name = "canary_rs"
+path = "src/lib.rs"
+
+[features]
+default = ["cpu", "ort-defaults"]
+cpu = []
+cuda = ["ort/cuda"]
+tensorrt = ["ort/tensorrt"]
+directml = ["ort/directml"]
+rocm = ["ort/rocm"]
+openvino = ["ort/openvino"]
+webgpu = ["ort/webgpu"]
+nnapi = ["ort/nnapi"]
+load-dynamic = ["ort/load-dynamic"]
+preload-dylibs = ["ort/preload-dylibs"]
+ort-defaults = ["ort/default"]
+
+[dependencies]
+# Pinned to the same release candidate as the vendored Kokoro fork: rc.15 is the first one whose
+# Windows build script links the ONNX Runtime DLLs without panicking.
+ort = { version = "=2.0.0-rc.15", features = ["ndarray"] }
+hound = "3.5.1"
+ndarray = "0.17.2"
+thiserror = "2.0.18"
+rubato = "2.0.0"
+audioadapter-buffers = "3.0.0"
+rustfft = "6.2"
+log = "0.4"
+nova-onnx-env = { path = "../nova-onnx-env" }

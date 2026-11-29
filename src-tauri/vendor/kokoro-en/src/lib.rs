@@ -21,7 +21,7 @@ use {
         collections::HashMap,
         env,
         path::Path,
-        sync::{Arc, OnceLock},
+        sync::Arc,
         time::Duration,
     },
     tokio::{fs::read, sync::Mutex},
@@ -130,16 +130,10 @@ enum ModelSource<'a> {
 }
 
 /// ONNX Runtime allows exactly one environment per process, and the probe above can build more
-/// than one session, so the environment is created once and shared by every session.
-static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
-
+/// than one session, so the environment is created once and shared by every session. Nova also
+/// loads Canary in this process, so the environment lives in `nova-onnx-env` rather than here.
 fn environment() -> Result<&'static Environment, KokoroError> {
-    if let Some(env) = ENVIRONMENT.get() {
-        return Ok(env);
-    }
-    let env = ort::init().with_name("kokoro").build()?;
-    ENVIRONMENT.set(env).expect("the environment is only set once");
-    Ok(ENVIRONMENT.get().expect("the environment was just set"))
+    nova_onnx_env::environment().map_err(KokoroError::Send)
 }
 
 fn build_session(source: ModelSource<'_>) -> Result<Session, KokoroError> {

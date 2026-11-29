@@ -15,30 +15,45 @@ use tauri::{AppHandle, Emitter, Manager};
 extern "C" {}
 
 mod agent;
+mod agents;
 mod brain;
+mod cards;
 mod companion;
+#[cfg(windows)]
+mod computer;
+mod conversation;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod kokoro;
+mod canary_install;
+mod download;
+mod focus;
 #[cfg(windows)]
 mod kokoro_install;
 mod links;
 mod llm;
+mod mcp;
+mod memory;
 mod motion;
 #[cfg(windows)]
 mod perception;
+mod reminders;
 mod safety;
 #[cfg(windows)]
 mod screen;
 mod tasks;
 #[cfg(windows)]
 mod screen_tools;
+mod shortcuts;
+mod skills;
+mod sync;
 mod tools;
 #[cfg(windows)]
 mod tts;
 mod voice;
-mod whisper_install;
+mod wake;
+mod web;
 #[cfg(windows)]
 mod window_capture;
 
@@ -103,8 +118,7 @@ mod follow {
         MONITOR_DEFAULTTOPRIMARY,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_LBUTTON, VK_S,
-        VK_SPACE,
+        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, VK_LBUTTON,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetForegroundWindow, GetWindowRect, PeekMessageW, SetWindowPos, MSG,
@@ -166,36 +180,30 @@ mod follow {
         let expanded = window.state::<Arc<AtomicBool>>().inner().clone();
         let previous = window.state::<crate::PreviousForeground>();
         let attention = window.state::<crate::desktop::Attention>();
-        let hotkey = unsafe {
-            RegisterHotKey(
-                None,
-                70,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                u32::from(VK_SPACE.0),
-            )
+        // The registered chords (summon, snip, ask, live) come from settings via `shortcuts`. They
+        // are bound to this thread, so a changed set is re-registered here, between frames.
+        let register = || {
+            let keys = crate::shortcuts::get();
+            let mut failed = Vec::new();
+            for (id, chord, fallback) in [
+                (70, keys.summon, "Click Nova to open it."),
+                (72, keys.snip, "Snip from the panel instead."),
+                (73, keys.ask, "Hold Alt over the region instead."),
+                (74, keys.live, "Start a Live call from the panel instead."),
+            ] {
+                unsafe {
+                    let _ = UnregisterHotKey(None, id);
+                    if RegisterHotKey(None, id, chord.hot_mods(), u32::from(chord.key)).is_err() {
+                        failed.push(format!("{} is already in use. {fallback}", crate::shortcuts::label(&chord)));
+                    }
+                }
+            }
+            for message in failed {
+                let _ = window.emit("nova-desktop-error", message);
+            }
+            crate::shortcuts::version()
         };
-        if hotkey.is_err() {
-            let _ = window.emit(
-                "nova-desktop-error",
-                "Ctrl+Alt+Space is already in use. Click Nova to open it.",
-            );
-        }
-        // A second chord, serviced by the same message loop, so a snip can start even when
-        // Nova is hidden. The id comes back in WM_HOTKEY, which is how the loop tells them apart.
-        let snip_hotkey = unsafe {
-            RegisterHotKey(
-                None,
-                72,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                u32::from(VK_S.0),
-            )
-        };
-        if snip_hotkey.is_err() {
-            let _ = window.emit(
-                "nova-desktop-error",
-                "Ctrl+Alt+S is already in use. Snip from the panel instead.",
-            );
-        }
+        let mut registered = register();
         let mut last_point = POINT::default();
         let mut last_moved = Instant::now();
         let mut dock_until = Instant::now();
@@ -211,18 +219,22 @@ mod follow {
             let dt = now.duration_since(last_frame).as_secs_f64();
             last_frame = now;
             let mut message = MSG::default();
-            let pressed = if (hotkey.is_ok() || snip_hotkey.is_ok())
-                && unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }
-                    .as_bool()
-            {
+            if crate::shortcuts::version() != registered {
+                registered = register();
+            }
+            let pressed = if unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool() {
                 message.wParam.0 as i32
             } else {
                 0
             };
-            let summon = hotkey.is_ok() && pressed == 70;
+            let summon = pressed == 70;
+            let ask = pressed == 73;
+            if pressed == 74 {
+                let _ = window.emit("nova-live-toggle", ());
+            }
             // Handled before the hidden-window bail-out below: the whole point of this chord is
             // that it works without opening the panel first.
-            if snip_hotkey.is_ok() && pressed == 72 {
+            if pressed == 72 {
                 // A capture takes tens of milliseconds; the follow loop must not stall on it.
                 let app = window.app_handle().clone();
                 std::thread::spawn(move || crate::screen::snip_hotkey(&app));
@@ -231,10 +243,10 @@ mod follow {
             if !foreground.is_invalid() && foreground != hwnd {
                 previous.0.store(foreground.0 as isize, Ordering::Release);
             }
-            if !window.is_visible().unwrap_or(false) && !summon {
+            if !window.is_visible().unwrap_or(false) && !summon && !ask {
                 continue;
             }
-            if summon {
+            if summon || ask {
                 if click_through && window.set_ignore_cursor_events(false).is_ok() {
                     click_through = false;
                 }
@@ -257,7 +269,7 @@ mod follow {
             if unsafe { GetCursorPos(&mut pt) }.is_err() {
                 continue;
             }
-            if summon {
+            if summon || ask {
                 let mi = work_area(pt, false);
                 let x = (pt.x + OFFSET_PX)
                     .clamp(mi.rcWork.left, (mi.rcWork.right - w).max(mi.rcWork.left));
@@ -266,7 +278,18 @@ mod follow {
                 let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
                 let _ = window.set_focusable(true);
                 let _ = window.set_focus();
-                let _ = window.emit("nova-command", ());
+                if summon {
+                    let _ = window.emit("nova-command", ());
+                }
+                if ask {
+                    // UIA, capture, and OCR can take longer than a frame; park them on a thread
+                    // so the cursor spring keeps its 60 FPS promise.
+                    let app = window.app_handle().clone();
+                    std::thread::spawn(move || {
+                        let result = crate::desktop::inspect_at_cursor();
+                        let _ = app.emit_to("main", "nova-ask-pointer", result);
+                    });
+                }
                 continue;
             }
             let distance = f64::from(pt.x - last_point.x).hypot(f64::from(pt.y - last_point.y));
@@ -279,6 +302,10 @@ mod follow {
             last_point = pt;
             let inside =
                 pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom;
+            // Where the user last pointed outside Nova: the field "type it here" means.
+            if !inside {
+                crate::computer::note_pointer(pt.x, pt.y);
+            }
             let mi = work_area(pt, false);
             let fullscreen = foreground != hwnd && fullscreen_on(foreground, mi.rcMonitor);
             let passing = fullscreen && !expanded.load(Ordering::Acquire);
@@ -404,7 +431,8 @@ mod follow {
 /// Collapsed dot and the panel it expands into (logical px). Mirrors styles.css.
 const DOT_W: f64 = 76.0;
 const DOT_H: f64 = 76.0;
-const PANEL_W: f64 = 360.0;
+/// The companion is 360 wide; Setup and the first-run tour use the extra room for their page list.
+const PANEL_W: f64 = 600.0;
 const PANEL_H: f64 = 560.0;
 
 /// The window *is* the widget: a 76px dot that grows into the panel, so no
@@ -509,6 +537,12 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_dir(app)?.join("settings.json"))
 }
 
+/// Conversation memory lives beside settings, not inside the user's notes. It is Nova's own
+/// bounded transcript, with its own switch and Forget button.
+fn conversation_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join("conversations.json"))
+}
+
 fn read_or_default<T: serde::de::DeserializeOwned + Default>(path: PathBuf) -> T {
     std::fs::read_to_string(path)
         .ok()
@@ -553,9 +587,9 @@ fn current_settings(app: &AppHandle) -> llm::Settings {
         .map(read_or_default::<llm::Settings>)
         .unwrap_or_default()
         .with_env();
-    // Blank whisper paths are filled from PATH and the usual install folders, so push-to-talk
-    // works on a machine where whisper.cpp was installed the normal way.
-    voice::resolve(&mut settings);
+    // A blank Canary folder is filled from the app's own download, so push-to-talk keeps working
+    // if settings.json was lost or the folder was never saved.
+    voice::resolve(&mut settings, crate::data_dir(app).ok());
     settings
 }
 
@@ -721,16 +755,17 @@ fn save_settings(app: AppHandle, settings: llm::Settings) -> Result<(), String> 
     // and capped: the panel must not be the only guard on what a chip may say.
     let settings = settings.sanitized();
     companion::route(&settings, companion::Action::Ask)?;
-    if !settings.whisper_model.trim().is_empty()
-        && !std::path::Path::new(settings.whisper_model.trim()).is_file()
+    if !settings.canary_model.trim().is_empty()
+        && !voice::model_dir_valid(std::path::Path::new(settings.canary_model.trim()))
     {
-        return Err("The Whisper model file is missing.".into());
+        return Err("The Canary model folder needs an encoder, a decoder and vocab.txt.".into());
     }
+    shortcuts::apply(&settings.shortcuts)?;
     write_atomic(settings_path(&app)?, &settings)?;
     #[cfg(windows)]
     {
         let mut spoken = settings.with_env();
-        voice::resolve(&mut spoken);
+        voice::resolve(&mut spoken, crate::data_dir(&app).ok());
         desktop::configure_voice(&spoken);
     }
     Ok(())
@@ -850,6 +885,26 @@ async fn ask_companion(
     // Read once, here: the window in front is only true for the moment of the request, and
     // `answer_with` stays a pure prompt builder that any machine can test.
     let ground = grounding(&settings);
+    // Conversation memory is only for conversational actions. A grammar fix or a translation
+    // must never reread (or write) the chat, and inline helpers never come through here at all.
+    let conversational = action.conversational();
+    let history = if settings.remember_chats && conversational {
+        conversation_path(&app)
+            .ok()
+            .map(|path| conversation::recent(&path, conversation::MAX_HISTORY_CHARS))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let remember = settings.remember_chats && conversational;
+    let memory_path = conversation_path(&app).ok();
+    let action_name = action.as_str().to_string();
+    let memory_prompt = prompt.clone();
+    let mode = if conversational {
+        companion::RequestMode::MainAgent
+    } else {
+        companion::RequestMode::SingleShot
+    };
     let (mut reply, spoke) = tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         {
@@ -872,13 +927,26 @@ async fn ask_companion(
                 let _ = app.emit("nova-tool", serde_json::json!({ "name": name, "summary": summary }));
             };
             let confirm = |summary: &str, detail: &str| confirm_with_user(&app, summary, detail);
-            let answer = companion::answer_with(
-                &settings, action, &prompt, &context, &ground, image, Some(&send), &agent::Hooks {
+            let answer = companion::answer_with_mode(
+                mode, &settings, action, &prompt, &context, &ground, image, &history, Some(&send), &agent::Hooks {
                     app: Some(&app),
                     on_tool: Some(&on_tool),
                     confirm: Some(&confirm),
+                    background: false,
                 },
             )?;
+            if remember {
+                if let Some(path) = &memory_path {
+                    let _ = conversation::record(
+                        path,
+                        &action_name,
+                        &memory_prompt,
+                        &answer.text,
+                        &answer.model,
+                        answer.local,
+                    );
+                }
+            }
             let spoke = speaker.as_mut().map(|speaker| speaker.finish()).unwrap_or(false);
             Ok::<_, String>((answer, spoke))
         }
@@ -889,13 +957,26 @@ async fn ask_companion(
                 let _ = app.emit("nova-tool", serde_json::json!({ "name": name, "summary": summary }));
             };
             let confirm = |summary: &str, detail: &str| confirm_with_user(&app, summary, detail);
-            let answer = companion::answer_with(
-                &settings, action, &prompt, &context, &ground, image, Some(&send), &agent::Hooks {
+            let answer = companion::answer_with_mode(
+                mode, &settings, action, &prompt, &context, &ground, image, &history, Some(&send), &agent::Hooks {
                     app: Some(&app),
                     on_tool: Some(&on_tool),
                     confirm: Some(&confirm),
+                    background: false,
                 },
             )?;
+            if remember {
+                if let Some(path) = &memory_path {
+                    let _ = conversation::record(
+                        path,
+                        &action_name,
+                        &memory_prompt,
+                        &answer.text,
+                        &answer.model,
+                        answer.local,
+                    );
+                }
+            }
             Ok::<_, String>((answer, false))
         }
     })
@@ -903,6 +984,34 @@ async fn ask_companion(
     .map_err(|e| format!("Nova couldn't finish: {e}"))??;
     reply.spoken = spoke;
     Ok(reply)
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct ConversationView {
+    count: usize,
+    last_at: Option<u64>,
+    enabled: bool,
+}
+
+#[tauri::command]
+fn conversation_status(app: AppHandle) -> Result<ConversationView, String> {
+    // Read the saved switch directly: this runs after every reply, and it has no reason to
+    // re-run voice detection or the rest of the settings pipeline.
+    let enabled = settings_path(&app)
+        .map(read_or_default::<llm::Settings>)
+        .unwrap_or_default()
+        .remember_chats;
+    let status = conversation::status(&conversation_path(&app)?);
+    Ok(ConversationView {
+        count: status.count,
+        last_at: status.last_at,
+        enabled,
+    })
+}
+
+#[tauri::command]
+fn clear_conversation(app: AppHandle) -> Result<(), String> {
+    conversation::clear(&conversation_path(&app)?)
 }
 
 /// Parks a confirmation on the shared map, tells the panel, and waits for the click. A panel that
@@ -959,6 +1068,247 @@ fn brain_check(path: String) -> Result<Vec<String>, String> {
     }
 }
 
+#[tauri::command]
+fn list_reminders(app: AppHandle) -> Result<Vec<reminders::Reminder>, String> {
+    Ok(reminders::list(&data_dir(&app)?))
+}
+
+/// The panel's own add: the user typed it, so a job needs no extra confirmation here.
+#[tauri::command]
+fn add_reminder(app: AppHandle, text: String, due: String, repeat: String, job: bool) -> Result<reminders::Reminder, String> {
+    reminders::add(&data_dir(&app)?, &text, &due, &repeat, job)
+}
+
+#[tauri::command]
+fn cancel_reminder(app: AppHandle, id: String) -> Result<(), String> {
+    reminders::remove(&data_dir(&app)?, &id).map(|_| ())
+}
+
+#[tauri::command]
+fn snooze_reminder(app: AppHandle, id: String, until: String) -> Result<reminders::Reminder, String> {
+    reminders::snooze(&data_dir(&app)?, &id, &until)
+}
+
+#[tauri::command]
+fn start_focus(minutes: u64, task: String) -> focus::Status {
+    focus::start(minutes, &task)
+}
+
+#[tauri::command]
+fn stop_focus() -> focus::Status {
+    focus::stop();
+    focus::status()
+}
+
+#[tauri::command]
+fn focus_status() -> focus::Status {
+    focus::status()
+}
+
+#[tauri::command]
+fn list_skills(app: AppHandle) -> Result<Vec<skills::Skill>, String> {
+    let settings = current_settings(&app);
+    let brain = brain::resolve(&settings.second_brain).ok().flatten();
+    Ok(skills::list(&data_dir(&app)?, brain.as_ref().map(|b| b.root.as_path())))
+}
+
+#[tauri::command]
+fn delete_skill(app: AppHandle, slug: String) -> Result<(), String> {
+    skills::delete(&data_dir(&app)?, &slug)
+}
+
+/// Nova's durable memories, as the same text the agent's recall returns.
+#[tauri::command]
+fn list_memories(app: AppHandle) -> Result<String, String> {
+    match brain::resolve(&current_settings(&app).second_brain)? {
+        Some(brain) => memory::recall_text(&brain, "", 12),
+        None => Ok("Set a Second Brain folder to keep durable memories.".into()),
+    }
+}
+
+/// A plain-text report for bug reports: versions, switches and what is installed. Keys are
+/// replaced by "set"/"blank" and never written.
+#[tauri::command]
+fn save_diagnostics(app: AppHandle) -> Result<String, String> {
+    let settings = current_settings(&app);
+    let mut value = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+    if let Some(map) = value.as_object_mut() {
+        for (key, field) in map.iter_mut() {
+            if key.contains("key") {
+                *field = serde_json::json!(if field.as_str().is_some_and(|v| !v.is_empty()) { "set" } else { "blank" });
+            }
+        }
+    }
+    let data = data_dir(&app)?;
+    let brain_lines = match brain::resolve(&settings.second_brain) {
+        Ok(Some(brain)) => brain::describe(&brain).join("; "),
+        Ok(None) => "not configured".into(),
+        Err(error) => error,
+    };
+    let report = format!(
+        "NovaStars diagnostics\nversion: {}\nos: {} {}\ntime: {}\nreminders: {}\nskills: {}\nfocus: {}\nsecond brain: {}\n\nsettings (keys redacted):\n{}\n",
+        app.package_info().version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z"),
+        reminders::list(&data).len(),
+        skills::list(&data, None).len(),
+        if focus::status().active { "on" } else { "off" },
+        brain_lines,
+        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
+    );
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    let file = dir.join(format!("NovaStars-diagnostics-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    std::fs::write(&file, report).map_err(|e| e.to_string())?;
+    Ok(file.display().to_string())
+}
+
+/// Where "Create a new one" puts the Second Brain: "<Name> OS" on the real Desktop (the shell's
+/// own folder, so a OneDrive-redirected or localized Desktop still works).
+#[tauri::command]
+fn default_brain_path(app: AppHandle, name: String) -> Result<String, String> {
+    let name: String = name.chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect::<String>().trim().to_string();
+    let folder = if name.is_empty() { "Nova OS".to_string() } else { format!("{name} OS") };
+    Ok(app.path().desktop_dir().map_err(|e| e.to_string())?.join(folder).display().to_string())
+}
+
+/// The tour's "getting to know you": saved as one durable note, which the user typed and sent.
+#[tauri::command]
+fn remember_about(app: AppHandle, text: String) -> Result<String, String> {
+    let Some(brain) = brain::resolve(&current_settings(&app).second_brain)? else {
+        return Err("Set up a Second Brain first so Nova has somewhere to keep this.".into());
+    };
+    let tags = vec!["profile".to_string()];
+    memory::remember(&brain, memory::Kind::Note, "About the user", text.trim(), &tags, None).map(|entry| entry.id)
+}
+
+/// The routing choice, saved on its own so the panel's dropdown doesn't need a full Save.
+#[tauri::command]
+fn set_route(app: AppHandle, route: String) -> Result<(), String> {
+    if !["ask", "auto", "reason"].contains(&route.as_str()) {
+        return Err("Route must be ask, auto or reason.".into());
+    }
+    let path = settings_path(&app)?;
+    let mut settings: llm::Settings = read_or_default(path.clone());
+    settings.route = route;
+    write_atomic(path, &settings)
+}
+
+#[tauri::command]
+fn get_card(id: String) -> Option<cards::Card> {
+    cards::get(&id)
+}
+
+#[tauri::command]
+fn update_card(app: AppHandle, id: String, data: serde_json::Value) -> Result<(), String> {
+    cards::update(&app, &id, data)
+}
+
+#[tauri::command]
+fn close_card(app: AppHandle, id: String) {
+    cards::close(&app, &id);
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn save_card_image(app: AppHandle, id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || cards::save_image(&app, &id)).await.map_err(|e| e.to_string())?
+}
+
+/// The Abilities page's "Install": the user typed the link, so no extra confirmation.
+#[tauri::command]
+async fn install_skill_link(app: AppHandle, source: String) -> Result<String, String> {
+    let data = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (name, description, steps) = skills::fetch_skill(&source, |url| links::fetch(url).map(|page| page.body))?;
+        skills::save(&data, &name, &description, &steps)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_agents() -> Vec<agents::Run> {
+    agents::list()
+}
+
+#[tauri::command]
+fn send_agent(app: AppHandle, title: String, task: String) -> Result<String, String> {
+    agents::spawn(&app, &title, &task, "")
+}
+
+/// Starts (or reuses) a connection and lists its tools, for the Connections page.
+#[tauri::command]
+async fn test_connection(connection: mcp::Connection) -> Result<Vec<mcp::Tool>, String> {
+    tauri::async_runtime::spawn_blocking(move || mcp::test(&connection)).await.map_err(|e| e.to_string())?
+}
+
+/// Adds or replaces one connection in settings.json. Reads the file as saved (not with the
+/// environment overrides), so an env-provided key is never written to disk.
+fn add_connection_setting(app: &AppHandle, connection: mcp::Connection) -> Result<(), String> {
+    let path = settings_path(app)?;
+    let mut settings: llm::Settings = read_or_default(path.clone());
+    settings.connections.retain(|c| mcp::slug(&c.name) != mcp::slug(&connection.name));
+    settings.connections.push(connection);
+    write_atomic(path, &settings)?;
+    let _ = app.emit("nova-settings-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn run_sync(app: AppHandle) -> Result<String, String> {
+    let settings = current_settings(&app);
+    let data = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || sync::run(&data, &settings.sync_folder, &settings.sync_passphrase))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Nova is still talking: a streamed reply is being synthesized or the Windows voice is mid-sentence.
+#[tauri::command]
+fn is_speaking() -> bool {
+    #[cfg(windows)]
+    {
+        tts::streaming_active() || desktop::SYSTEM_SPEAKING.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// One background clock for reminders, jobs and the focus block. Reminders fire within ~15 s;
+/// the window in front is looked at on the same beat.
+fn spawn_scheduler(app: AppHandle) {
+    let mut tick: u64 = 0;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        tick += 1;
+        // Sync every two minutes when a folder and passphrase are set; a failure is reported once
+        // per change of message, not every round.
+        if tick % 8 == 1 {
+            let settings = current_settings(&app);
+            if !settings.sync_folder.trim().is_empty() && !settings.sync_passphrase.is_empty() {
+                if let Ok(data) = data_dir(&app) {
+                    let result = sync::run(&data, &settings.sync_folder, &settings.sync_passphrase);
+                    let _ = app.emit("nova-sync", result.unwrap_or_else(|error| format!("Sync failed: {error}")));
+                }
+            }
+        }
+        if let Ok(data) = data_dir(&app) {
+            for reminder in reminders::take_due(&data, chrono::Local::now()) {
+                let _ = app.emit("nova-reminder", &reminder);
+            }
+        }
+        #[cfg(windows)]
+        if focus::status().active {
+            let (front, title) = desktop::foreground();
+            if let Some(event) = focus::tick(&front, &title, &current_settings(&app).focus_distractions) {
+                let _ = app.emit("nova-focus", &event);
+                let _ = app.emit("nova-focus-status", focus::status());
+            }
+        }
+    });
+}
+
 /// Creates the starter notes folder (never overwriting) and reports what now exists.
 #[tauri::command]
 fn brain_create(path: String) -> Result<Vec<String>, String> {
@@ -1006,8 +1356,36 @@ pub fn run() {
             ask_companion,
             test_provider,
             resolve_ask,
+            conversation_status,
+            clear_conversation,
             brain_check,
             brain_create,
+            list_reminders,
+            add_reminder,
+            cancel_reminder,
+            snooze_reminder,
+            start_focus,
+            stop_focus,
+            focus_status,
+            list_skills,
+            delete_skill,
+            list_memories,
+            save_diagnostics,
+            default_brain_path,
+            remember_about,
+            set_route,
+            get_card,
+            update_card,
+            close_card,
+            #[cfg(windows)]
+            save_card_image,
+            list_agents,
+            send_agent,
+            test_connection,
+            run_sync,
+            is_speaking,
+            install_skill_link,
+            wake::wake_check,
             #[cfg(windows)]
             screen::capture_screen,
             #[cfg(windows)]
@@ -1031,7 +1409,7 @@ pub fn run() {
             companion::decode_drop,
             links::read_link,
             voice::transcribe_voice,
-            whisper_install::download_whisper,
+            canary_install::download_canary,
             #[cfg(windows)]
             kokoro_install::download_kokoro,
             #[cfg(windows)]
@@ -1171,6 +1549,9 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // A hand-edited bad chord keeps the defaults rather than stopping the app.
+            let _ = shortcuts::apply(&current_settings(app.handle()).shortcuts);
+            spawn_scheduler(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(windows)]
                 {

@@ -2,6 +2,12 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Nova companion window capabilities",
-  "windows": ["main", "ghost", "snip", "overlay-*"],
-  "permissions": ["core:default"]
+  "windows": ["main", "ghost", "snip", "overlay-*", "card-*"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-toggle-maximize"
+  ]
 }

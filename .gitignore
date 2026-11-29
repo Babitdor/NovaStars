@@ -5,3 +5,10 @@ src-tauri/gen/schemas
 .tmp
 __pycache__/
 *.py[cod]
+
+# Local tools and reference material, never part of the app
+reference/
+.commandcode/
+.nova/
+.serena/
+command-code-session-*.html

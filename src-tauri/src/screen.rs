@@ -217,7 +217,7 @@ pub struct CaptureState {
     watch: Option<Arc<WatchSession>>,
     /// Set by the Ctrl+Alt+S chord, so the crop answers itself instead of waiting for a click.
     snip_auto: bool,
-    shared: Option<RECT>,
+    pub(crate) shared: Option<RECT>,
     pub(crate) shared_window: Option<windows::Graphics::Capture::GraphicsCaptureItem>,
     proposal: Option<Pending>,
     sequence: u64,
@@ -252,45 +252,6 @@ unsafe extern "system" fn monitor_enum_proc(
     let monitors = &mut *(data.0 as *mut Vec<RECT>);
     monitors.push(*rect);
     true.into()
-}
-
-/// A verified click at a 0–10000 position inside `region`: the click is the approval, so the
-/// target is re-derived, re-checked against Nova's own windows and the modifiers, and the cursor
-/// position is confirmed between the move and the press — the same guarantees the preview flow
-/// gets from its stored `Pending`, compressed into the instant after the user says go.
-pub(crate) fn click_confirmed(app: &AppHandle, region: RECT, x: u32, y: u32) -> Result<(), String> {
-    if x > 10000 || y > 10000 {
-        return Err("The click position was outside the screen.".into());
-    }
-    let point = desktop_point(region, x, y);
-    target_window(app, point)?;
-    if [
-        VK_ESCAPE, VK_CONTROL, VK_MENU, VK_SHIFT, VK_LBUTTON, VK_RBUTTON,
-    ]
-    .into_iter()
-    .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
-    {
-        return Err("The click was canceled.".into());
-    }
-    unsafe { SetCursorPos(point.x, point.y) }.map_err(|error| error.to_string())?;
-    let mut cursor = POINT::default();
-    unsafe { GetCursorPos(&mut cursor) }.map_err(|error| error.to_string())?;
-    if cursor != point {
-        return Err("The pointer did not reach the target.".into());
-    }
-    let inputs = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|dw_flags| INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dwFlags: dw_flags,
-                ..Default::default()
-            },
-        },
-    });
-    if unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } != 2 {
-        return Err("Windows rejected the click.".into());
-    }
-    Ok(())
 }
 
 /// Remembers where the agent's screenshot came from, so `draw` marks resolve the way the model
@@ -356,6 +317,8 @@ pub fn share_screen(app: AppHandle, enabled: bool) -> Result<(), String> {
     } else {
         None
     };
+    // Changing the source ends any watch that was following the old one.
+    stop_watch(&app);
     let state = app.state::<ScreenState>();
     let mut state = state.lock().map_err(|error| error.to_string())?;
     state.shared = region;
@@ -408,7 +371,10 @@ const WATCH_TICK: Duration = Duration::from_secs(2);
 const WATCH_GAP: Duration = Duration::from_secs(5);
 const WATCH_MAX_REQUESTS: u32 = 20;
 const WATCH_IDLE: Duration = Duration::from_secs(600);
-const WATCH_PROMPT: &str = "Note in one short sentence what changed on screen and what it means.";
+const WATCH_GRID: i32 = 96;
+const WATCH_CHANGE_CELLS: usize = 3;
+const WATCH_SETTLE_CELLS: usize = 2;
+const WATCH_PROMPT: &str = "The image shows the previous screen on the left and the current screen on the right, separated by a dark bar. In one short sentence, say what changed and what it means.";
 
 #[derive(Clone, Serialize)]
 struct Watching {
@@ -416,13 +382,84 @@ struct Watching {
     requests: u32,
 }
 
+/// A watch follows whichever source the user shared: a display region or a window. Capturing the
+/// same source every tick keeps the signature and the before/after pair on the same pixels.
+enum WatchSource {
+    Display(RECT),
+    Window(windows::Graphics::Capture::GraphicsCaptureItem),
+}
+
+impl WatchSource {
+    fn capture(&self) -> Result<Frame, String> {
+        match self {
+            Self::Display(region) => Frame::capture(*region, 1100),
+            Self::Window(window) => {
+                let (width, height, pixels) = crate::window_capture::snapshot(window.clone())?;
+                Ok(Frame {
+                    region: RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    },
+                    width,
+                    height,
+                    pixels,
+                })
+            }
+        }
+    }
+}
+
+/// Luma sampled on a 96x96 grid. Comparing cells, rather than one hash, notices a single line of
+/// new text without treating every blinking caret as a change.
+#[derive(Clone, PartialEq, Eq)]
+struct WatchSignature {
+    cells: Vec<u8>,
+}
+
+impl WatchSignature {
+    fn from_frame(frame: &Frame) -> Self {
+        let mut cells = Vec::with_capacity((WATCH_GRID * WATCH_GRID) as usize);
+        for gy in 0..WATCH_GRID {
+            for gx in 0..WATCH_GRID {
+                let x = (gx * frame.width / WATCH_GRID).clamp(0, (frame.width - 1).max(0));
+                let y = (gy * frame.height / WATCH_GRID).clamp(0, (frame.height - 1).max(0));
+                let index = ((y * frame.width + x) * 4) as usize;
+                let luma = (u16::from(frame.pixels[index])
+                    + u16::from(frame.pixels[index + 1])
+                    + u16::from(frame.pixels[index + 2]))
+                    / 3;
+                cells.push(luma as u8);
+            }
+        }
+        Self { cells }
+    }
+
+    fn difference(&self, other: &Self) -> usize {
+        self.cells
+            .iter()
+            .zip(&other.cells)
+            .filter(|(left, right)| (*left).abs_diff(**right) > 4)
+            .count()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchDue {
+    Nothing,
+    Pending,
+    Ask,
+}
+
 /// A watch session is the only place Nova looks at the screen again and again, so the budget is
 /// enforced here instead of in the panel: a settled change, five seconds between questions,
 /// twenty questions per session, and a stop after ten quiet minutes.
 #[derive(Default)]
 struct WatchGate {
-    last: Option<u64>,
-    asked: Option<u64>,
+    last: Option<WatchSignature>,
+    pending: Option<WatchSignature>,
+    asked: Option<WatchSignature>,
     requests: u32,
     last_request: Option<Instant>,
     started: Option<Instant>,
@@ -433,63 +470,58 @@ impl WatchGate {
         self.started = Some(at);
     }
 
-    fn due(&mut self, hash: u64, now: Instant) -> bool {
-        let settled = self.last == Some(hash);
-        self.last = Some(hash);
-        match self.asked {
+    fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn due(&mut self, current: WatchSignature, now: Instant) -> WatchDue {
+        let Some(last) = self.last.as_ref() else {
             // The first picture is the baseline, not a note.
-            None => {
-                self.asked = Some(hash);
-                return false;
-            }
-            Some(asked) if asked == hash || !settled => return false,
-            Some(_) => {}
+            self.last = Some(current.clone());
+            self.asked = Some(current);
+            return WatchDue::Nothing;
+        };
+        let changed = current.difference(last);
+        self.last = Some(current.clone());
+        if changed >= WATCH_CHANGE_CELLS {
+            self.pending = Some(current);
+            return WatchDue::Pending;
         }
-        if self.requests >= WATCH_MAX_REQUESTS {
-            return false;
+        let Some(pending) = self.pending.as_ref() else {
+            return WatchDue::Nothing;
+        };
+        // Wait until the picture stops moving before describing it.
+        if current.difference(pending) > WATCH_SETTLE_CELLS {
+            self.pending = Some(current);
+            return WatchDue::Pending;
         }
-        if self
-            .last_request
-            .is_some_and(|last| now.duration_since(last) < WATCH_GAP)
+        let unseen = self
+            .asked
+            .as_ref()
+            .is_none_or(|asked| current.difference(asked) >= WATCH_CHANGE_CELLS);
+        if !unseen {
+            self.pending = None;
+            return WatchDue::Nothing;
+        }
+        if self.requests >= WATCH_MAX_REQUESTS
+            || self
+                .last_request
+                .is_some_and(|last| now.duration_since(last) < WATCH_GAP)
         {
-            return false;
+            // Keep the pending picture so the throttle does not lose the change.
+            return WatchDue::Nothing;
         }
         self.requests += 1;
         self.last_request = Some(now);
-        self.asked = Some(hash);
-        true
+        self.asked = Some(current);
+        self.pending = None;
+        WatchDue::Ask
     }
 
     fn idle(&self, now: Instant) -> bool {
         let since = self.last_request.or(self.started).unwrap_or(now);
         now.duration_since(since) > WATCH_IDLE
     }
-}
-
-fn signature(region: RECT) -> Result<u64, String> {
-    let (width, height) = (region.right - region.left, region.bottom - region.top);
-    if width < 1 || height < 1 {
-        return Err("That display is gone. Stop watching and share it again.".into());
-    }
-    let pixels = capture_bgra(region.left, region.top, width, height, 32, 32)
-        .map_err(|error| format!("Couldn't look at the screen: {error}"))?;
-    Ok(signature_hash(&pixels))
-}
-
-/// Coarse on purpose: a 32x32 average quantised to 16 levels ignores a blinking caret but still
-/// moves when text appears.
-/// shortcut: a change confined to one grid cell can be missed, upgrade to per-cell diffing if a
-/// session ever reports too few notes.
-fn signature_hash(pixels: &[u8]) -> u64 {
-    pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325, |hash, pixel| {
-            let luma =
-                (u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])) / 3 / 16;
-            (hash ^ u64::from(luma)).wrapping_mul(0x100_0000_01b3)
-        })
 }
 
 fn watch_event(app: &AppHandle, requests: u32, state: &'static str) {
@@ -503,39 +535,67 @@ fn watch_event(app: &AppHandle, requests: u32, state: &'static str) {
     );
 }
 
+pub(crate) fn stop_watch(app: &AppHandle) {
+    let session = app
+        .state::<ScreenState>()
+        .lock()
+        .ok()
+        .and_then(|mut state| state.watch.take());
+    if let Some(session) = session {
+        session.stop.store(true, Ordering::Release);
+        let requests = session.requests.load(Ordering::Acquire);
+        watch_event(app, requests, "stopped");
+    }
+}
+
 #[tauri::command]
 pub fn watch_screen(app: AppHandle, enabled: bool) -> Result<(), String> {
     let state = app.state::<ScreenState>();
-    let (region, session) = {
+    let (previous, source, session) = {
         let mut state = state.lock().map_err(|error| error.to_string())?;
-        if let Some(previous) = state.watch.take() {
-            previous.stop.store(true, Ordering::Release);
-            if !enabled {
-                let requests = previous.requests.load(Ordering::Acquire);
-                drop(state);
-                watch_event(&app, requests, "stopped");
-                return Ok(());
+        if !enabled {
+            let previous = state.watch.take();
+            if let Some(previous) = &previous {
+                previous.stop.store(true, Ordering::Release);
             }
+            (previous, None, None)
+        } else {
+            // A watch follows the source the user actually shared, display or window.
+            let source = if let Some(window) = state.shared_window.clone() {
+                WatchSource::Window(window)
+            } else if let Some(region) = state.shared {
+                WatchSource::Display(region)
+            } else {
+                return Err("Share this display or a window before starting a watch session.".into());
+            };
+            let previous = state.watch.take();
+            if let Some(previous) = &previous {
+                previous.stop.store(true, Ordering::Release);
+            }
+            let session = Arc::new(WatchSession {
+                stop: AtomicBool::new(false),
+                requests: AtomicU32::new(0),
+            });
+            state.watch = Some(session.clone());
+            (previous, Some(source), Some(session))
         }
-        // Never starts on its own: the region is the one the user picked while sharing.
-        let region = state
-            .shared
-            .ok_or("Share this display before starting a watch session.")?;
-        let session = Arc::new(WatchSession {
-            stop: AtomicBool::new(false),
-            requests: AtomicU32::new(0),
-        });
-        state.watch = Some(session.clone());
-        (region, session)
     };
-    watch_event(&app, 0, "watching");
-    std::thread::spawn(move || watch_loop(app, region, session));
+    if let Some(previous) = previous {
+        let requests = previous.requests.load(Ordering::Acquire);
+        watch_event(&app, requests, "stopped");
+    }
+    if let (Some(source), Some(session)) = (source, session) {
+        watch_event(&app, 0, "watching");
+        std::thread::spawn(move || watch_loop(app, source, session));
+    }
     Ok(())
 }
 
-fn watch_loop(app: AppHandle, region: RECT, session: Arc<WatchSession>) {
+fn watch_loop(app: AppHandle, source: WatchSource, session: Arc<WatchSession>) {
     let mut gate = WatchGate::default();
     gate.begin(Instant::now());
+    let mut last_frame: Option<Frame> = None;
+    let mut before_frame: Option<Frame> = None;
     loop {
         std::thread::sleep(WATCH_TICK);
         let stopped = session.stop.load(Ordering::Acquire)
@@ -548,57 +608,128 @@ fn watch_loop(app: AppHandle, region: RECT, session: Arc<WatchSession>) {
             break;
         }
         let now = Instant::now();
-        let hash = match signature(region) {
-            Ok(hash) => hash,
+        let frame = match source.capture() {
+            Ok(frame) => frame,
             Err(error) => {
                 let _ = app.emit_to("main", "nova-desktop-error", error);
                 break;
             }
         };
-        if !gate.due(hash, now) {
-            continue;
-        }
-        session.requests.store(gate.requests, Ordering::Release);
-        watch_event(&app, gate.requests, "watching");
-        let context = crate::desktop::focused_text().unwrap_or_default();
-        let settings = crate::current_settings(&app);
-        // Text first; pixels only when the focused window has nothing readable in it.
-        let image = if context.trim().is_empty() {
-            Frame::capture(region, 1100)
-                .ok()
-                .and_then(|frame| frame.image().ok())
-        } else {
-            None
-        };
-        match crate::companion::answer_with(
-            &settings,
-            crate::companion::Action::Ask,
-            WATCH_PROMPT,
-            &context,
-            "",
-            image,
-            None,
-            &crate::agent::Hooks::none(),
-        ) {
-            Ok(reply) => {
-                let _ = app.emit_to("main", "nova-watch-note", reply.text);
+        let signature = WatchSignature::from_frame(&frame);
+        match gate.due(signature, now) {
+            WatchDue::Nothing => {
+                if !gate.pending() {
+                    before_frame = None;
+                }
             }
-            Err(error) => {
-                let _ = app.emit_to("main", "nova-desktop-error", error);
-                break;
+            WatchDue::Pending => {
+                if before_frame.is_none() {
+                    before_frame = last_frame.take();
+                }
+            }
+            WatchDue::Ask => {
+                let before = before_frame.take().or_else(|| last_frame.take());
+                let image = match before {
+                    Some(before) => side_by_side(&before, &frame)
+                        .or_else(|_| frame.image())
+                        .ok(),
+                    None => frame.image().ok(),
+                };
+                let Some(image) = image else {
+                    let _ = app.emit_to(
+                        "main",
+                        "nova-desktop-error",
+                        "Couldn't prepare the watched screen for the vision model.",
+                    );
+                    break;
+                };
+                session.requests.store(gate.requests, Ordering::Release);
+                watch_event(&app, gate.requests, "watching");
+                let settings = crate::current_settings(&app);
+                match crate::companion::answer_with(
+                    &settings,
+                    crate::companion::Action::Ask,
+                    WATCH_PROMPT,
+                    "",
+                    "",
+                    Some(image),
+                    None,
+                    &crate::agent::Hooks::none(),
+                ) {
+                    Ok(reply) => {
+                        let _ = app.emit_to("main", "nova-watch-note", reply.text);
+                    }
+                    Err(error) => {
+                        let _ = app.emit_to("main", "nova-desktop-error", error);
+                        break;
+                    }
+                }
             }
         }
+        last_frame = Some(frame);
     }
     session.stop.store(true, Ordering::Release);
-    let requests = session.requests.load(Ordering::Acquire);
-    watch_event(&app, requests, "stopped");
-    if let Ok(mut state) = app.state::<ScreenState>().lock() {
-        if state
-            .watch
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &session))
-        {
-            state.watch = None;
+    // A replaced session must not report "stopped" over its replacement's "watching".
+    let current = app
+        .state::<ScreenState>()
+        .lock()
+        .ok()
+        .map(|mut state| {
+            if state
+                .watch
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
+            {
+                state.watch = None;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if current {
+        let requests = session.requests.load(Ordering::Acquire);
+        watch_event(&app, requests, "stopped");
+    }
+}
+
+/// Before on the left, now on the right, with a dark divider. One image is the whole interface:
+/// every vision provider accepts one attachment, and the model has both states to compare.
+fn side_by_side(before: &Frame, after: &Frame) -> Result<Image, String> {
+    const GAP: i32 = 8;
+    let width = before.width + GAP + after.width;
+    let height = before.height.max(after.height);
+    if width < 1 || height < 1 {
+        return Err("The watched screen has no pixels.".into());
+    }
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        *pixel = [24, 24, 24, 255];
+    }
+    copy_frame(&mut pixels, width, before, 0);
+    copy_frame(&mut pixels, width, after, before.width + GAP);
+    Frame {
+        region: RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+        width,
+        height,
+        pixels,
+    }
+    .image()
+}
+
+fn copy_frame(destination: &mut [u8], destination_width: i32, frame: &Frame, offset_x: i32) {
+    let row_bytes = (frame.width * 4) as usize;
+    for y in 0..frame.height {
+        let source = ((y * frame.width) * 4) as usize;
+        let target = (((y * destination_width) + offset_x) * 4) as usize;
+        if source + row_bytes <= frame.pixels.len() && target + row_bytes <= destination.len() {
+            destination[target..target + row_bytes]
+                .copy_from_slice(&frame.pixels[source..source + row_bytes]);
         }
     }
 }
@@ -668,9 +799,21 @@ pub async fn finish_snip(app: AppHandle, bounds: Option<Bounds>) -> Result<(), S
     };
     let attachment = tauri::async_runtime::spawn_blocking(move || -> Result<Attachment, String> {
         let frame = frame.crop(bounds)?;
-        // Snips hand the cropped pixels to the vision model instead of transcribing them with
-        // the OS OCR engine, so a text snip now needs a configured vision model and, in the
-        // Cloud tier, sends the crop to the configured provider.
+        // A text snip is transcribed where it was taken: the selection already says what is
+        // relevant, and the local OCR engine needs no vision model. If OCR finds nothing, fall
+        // back to the pixels so the vision path still has a chance.
+        if text_only {
+            if let Ok(text) = crate::desktop::ocr_bgra(&frame.pixels, frame.width, frame.height) {
+                let text = crate::desktop::capped_screen_text(&text);
+                if !text.is_empty() {
+                    return Ok(Attachment {
+                        name: "Snipped text".into(),
+                        text,
+                        image: None,
+                    });
+                }
+            }
+        }
         Ok(Attachment {
             name: if text_only {
                 "Snipped text"
@@ -780,7 +923,7 @@ fn control_decision(
     ))
 }
 
-fn target_window(app: &AppHandle, point: POINT) -> Result<isize, String> {
+pub(crate) fn target_window(app: &AppHandle, point: POINT) -> Result<isize, String> {
     let target = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
     if target.is_invalid()
         || app
@@ -986,6 +1129,46 @@ mod tests {
                 .contains(&expected.to_ascii_lowercase()));
         }
     }
+    fn watch_signature(value: u8) -> WatchSignature {
+        WatchSignature {
+            cells: vec![value; (WATCH_GRID * WATCH_GRID) as usize],
+        }
+    }
+
+    #[test]
+    fn a_watch_pair_is_before_and_after_side_by_side() {
+        let frame = |value: u8| Frame {
+            region: RECT {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 2,
+            },
+            width: 4,
+            height: 2,
+            pixels: vec![value; 4 * 2 * 4],
+        };
+        let image = side_by_side(&frame(20), &frame(200)).expect("pair image");
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&image.data)
+            .expect("base64");
+        let decoded = image::load_from_memory(&bytes).expect("png");
+        assert_eq!((decoded.width(), decoded.height()), (4 + 8 + 4, 2));
+    }
+
+    #[test]
+    fn watch_signatures_notice_a_small_change() {
+        let base = watch_signature(10);
+        let mut changed = base.clone();
+        changed.cells[0] = 200;
+        assert_eq!(base.difference(&changed), 1);
+        assert_eq!(
+            watch_signature(10).difference(&watch_signature(20)),
+            (WATCH_GRID * WATCH_GRID) as usize
+        );
+    }
+
     #[test]
     fn a_static_screen_never_reaches_the_model() {
         let mut gate = WatchGate::default();
@@ -994,7 +1177,10 @@ mod tests {
         let mut now = start;
         for _ in 0..30 {
             now += WATCH_TICK;
-            assert!(!gate.due(42, now));
+            assert_eq!(
+                gate.due(watch_signature(42), now),
+                WatchDue::Nothing
+            );
         }
         assert_eq!(gate.requests, 0);
     }
@@ -1004,12 +1190,25 @@ mod tests {
         let mut gate = WatchGate::default();
         let start = Instant::now();
         gate.begin(start);
-        assert!(!gate.due(1, start + WATCH_TICK));
-        // Still mid-change: one tick is not a settled picture.
-        assert!(!gate.due(2, start + 2 * WATCH_TICK));
-        assert!(gate.due(2, start + 3 * WATCH_TICK));
+        assert_eq!(
+            gate.due(watch_signature(0), start + WATCH_TICK),
+            WatchDue::Nothing,
+            "the first picture is the baseline"
+        );
+        assert_eq!(
+            gate.due(watch_signature(20), start + 2 * WATCH_TICK),
+            WatchDue::Pending,
+            "one tick is not a settled picture"
+        );
+        assert_eq!(
+            gate.due(watch_signature(20), start + 3 * WATCH_TICK),
+            WatchDue::Ask
+        );
         // The same picture is never asked about twice.
-        assert!(!gate.due(2, start + 4 * WATCH_TICK));
+        assert_eq!(
+            gate.due(watch_signature(20), start + 4 * WATCH_TICK),
+            WatchDue::Nothing
+        );
         assert_eq!(gate.requests, 1);
     }
 
@@ -1018,14 +1217,28 @@ mod tests {
         let mut gate = WatchGate::default();
         let start = Instant::now();
         gate.begin(start);
-        assert!(!gate.due(1, start));
-        assert!(!gate.due(2, start + WATCH_TICK));
-        assert!(gate.due(2, start + 2 * WATCH_TICK));
-        // A second settled change inside the five second gap waits, then goes through.
-        assert!(!gate.due(3, start + 3 * WATCH_TICK));
-        // Settled again four seconds after the first question: still inside the gap.
-        assert!(!gate.due(3, start + 4 * WATCH_TICK));
-        assert!(gate.due(3, start + 6 * WATCH_TICK));
+        assert_eq!(gate.due(watch_signature(0), start), WatchDue::Nothing);
+        assert_eq!(
+            gate.due(watch_signature(20), start + WATCH_TICK),
+            WatchDue::Pending
+        );
+        assert_eq!(
+            gate.due(watch_signature(20), start + 2 * WATCH_TICK),
+            WatchDue::Ask
+        );
+        assert_eq!(
+            gate.due(watch_signature(40), start + 3 * WATCH_TICK),
+            WatchDue::Pending
+        );
+        // Settled again three seconds after the first question: still inside the gap.
+        assert_eq!(
+            gate.due(watch_signature(40), start + 4 * WATCH_TICK),
+            WatchDue::Nothing
+        );
+        assert_eq!(
+            gate.due(watch_signature(40), start + 7 * WATCH_TICK),
+            WatchDue::Ask
+        );
         assert_eq!(gate.requests, 2);
     }
 
@@ -1035,25 +1248,21 @@ mod tests {
         let start = Instant::now();
         gate.begin(start);
         let mut now = start;
-        // Each picture holds for two ticks, so it settles and would be asked about.
-        for hash in 0..40u64 {
-            for _ in 0..2 {
-                now += WATCH_TICK;
-                let _ = gate.due(hash, now);
-            }
+        let _ = gate.due(watch_signature(0), now);
+        // Alternate two settled pictures so every change is a real, unseen one.
+        for index in 0..80 {
+            let value = if index % 2 == 0 { 20 } else { 40 };
+            now += WATCH_TICK;
+            let _ = gate.due(watch_signature(value), now);
+            now += WATCH_TICK;
+            let _ = gate.due(watch_signature(value), now);
         }
         assert_eq!(gate.requests, WATCH_MAX_REQUESTS);
-        // 80 ticks elapsed, so the last question was well inside the idle window.
-        assert!(!gate.idle(start + 80 * WATCH_TICK));
-        assert!(gate.idle(start + 81 * WATCH_TICK + WATCH_IDLE));
-    }
 
-    #[test]
-    fn signatures_track_pixels_not_timestamps() {
-        let dark = vec![0u8; 32 * 32 * 4];
-        let light = vec![255u8; 32 * 32 * 4];
-        assert_eq!(signature_hash(&dark), signature_hash(&dark.clone()));
-        assert_ne!(signature_hash(&dark), signature_hash(&light));
+        let mut idle_gate = WatchGate::default();
+        idle_gate.begin(start);
+        assert!(!idle_gate.idle(start + WATCH_IDLE / 2));
+        assert!(idle_gate.idle(start + WATCH_IDLE + WATCH_TICK));
     }
 
     #[test]

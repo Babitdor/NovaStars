@@ -94,3 +94,8 @@ export function stopStream() {
   player?.pause();
   releaseCurrent();
 }
+
+/** Something is still playing or queued here (a streamed reply or a one-shot). */
+export function isPlaying() {
+  return playing || pending.size > 0 || Boolean(player && player.src && !player.paused && !player.ended);
+}

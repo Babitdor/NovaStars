@@ -25,6 +25,7 @@ futures = "0.3.31"
 log = "0.4.29"
 misaki-rs = { version = "0.3.0", default-features = false }
 ndarray = "0.17.2"
+nova-onnx-env = { path = "../nova-onnx-env" }
 # Pinned exactly: rc.15 fixed the Windows build-script panics of rc.12-rc.13, renamed the EP
 # module, and introduced per-process environments, all of which this fork's lib.rs targets.
 ort = { version = "=2.0.0-rc.15", features = ["ndarray"] }

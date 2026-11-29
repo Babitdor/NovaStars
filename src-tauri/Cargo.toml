@@ -19,8 +19,11 @@ reqwest    = { version = "0.12", default-features = false, features = ["blocking
 base64     = "0.22"
 regex      = "1"
 tempfile   = "3"
-zip        = { version = "9.9.0", default-features = false, features = ["deflate"] }
 sha2       = "0.10"
+# Local wall-clock time for reminders (already in the tree through tauri).
+chrono     = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Encrypts the sync file (AES-256-GCM, PBKDF2); already in the tree through rustls.
+ring       = "0.17"
 # Local read-aloud voice. Default features off: the `g2p-espeak` feature compiles bundled
 # espeak-ng and needs CMake on PATH; the Misaki-only G2P builds with the usual toolchain and
 # covers everyday English (cmudict handles known words, unknown ones are letter-spelled).
@@ -31,9 +34,14 @@ sha2       = "0.10"
 # vendored at `vendor/kokoro-en` (Apache-2.0, patches listed in its VENDOR-NOTE.md) and swapped
 # in below. Delete both when upstream catches up.
 kokoro-en  = { version = "=0.1.4", default-features = false }
+# Local push-to-talk. Canary 180M Flash runs through ONNX Runtime in-process, next to Kokoro,
+# so both models share one environment (`vendor/nova-onnx-env`). No published canary-rs release
+# compiles against rc.15 without the fork in `vendor/canary-rs`.
+canary-rs  = { version = "=0.3.0", default-features = false, features = ["cpu", "ort-defaults"] }
 
 [patch.crates-io]
 kokoro-en = { path = "vendor/kokoro-en" }
+canary-rs = { path = "vendor/canary-rs" }
 
 [target.'cfg(windows)'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

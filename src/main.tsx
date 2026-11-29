@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { Snip } from "./Screen";
 import Overlay from "./Overlay";
+import { CardWindow } from "./Card";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
@@ -27,6 +28,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     {label === "ghost" ? <InlineSuggestion />
       : label === "snip" ? <Snip />
       : label.startsWith("overlay-") ? <Overlay />
+      : label.startsWith("card-") ? <CardWindow />
       : <App />}
   </React.StrictMode>
 );

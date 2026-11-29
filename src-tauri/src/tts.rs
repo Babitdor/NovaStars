@@ -668,6 +668,11 @@ fn clear_stream(id: u64) -> bool {
     }
 }
 
+/// Whether a streamed reply is still being synthesized (its audio may still be queued in the panel).
+pub(crate) fn streaming_active() -> bool {
+    STREAMING.lock().expect("the speaker registry never poisons").is_some()
+}
+
 /// Stops the reply that is currently speaking, if any: the worker stops between sentences, the
 /// renderer drops stale chunks, and the system voice purges what it has queued. Purging SAPI is
 /// unconditional because a one-shot `speak_text` may be talking even when no stream is registered.
@@ -685,7 +690,7 @@ mod tests {
 
     // Per-thread, because `fn` pointers cannot capture and every test runs on its own thread.
     thread_local! {
-        static SPOKEN: std::cell::Cell<usize> = std::cell::Cell::new(0);
+        static SPOKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// Stands in for the Windows voice: counts the sentences it was handed.
@@ -781,8 +786,10 @@ mod tests {
 
     #[test]
     fn a_cloud_failure_is_spoken_by_the_system_voice_exactly_once() {
-        let mut settings = Settings::default();
-        settings.voice_engine = VoiceEngine::Cloud;
+        let settings = Settings {
+            voice_engine: VoiceEngine::Cloud,
+            ..Settings::default()
+        };
         let before = spoken();
         let (speech, notice) = speak_with("The build failed.", &settings, record, never_local);
         assert!(
@@ -797,8 +804,10 @@ mod tests {
 
     #[test]
     fn the_local_engine_speaks_audio_and_the_system_voice_stays_silent() {
-        let mut settings = Settings::default();
-        settings.voice_engine = VoiceEngine::Local;
+        let settings = Settings {
+            voice_engine: VoiceEngine::Local,
+            ..Settings::default()
+        };
         let before = spoken();
         let (speech, notice) = speak_with("Anything.", &settings, record, working_local);
         assert!(matches!(speech, Speech::Audio(_)));
@@ -808,8 +817,10 @@ mod tests {
 
     #[test]
     fn a_local_failure_is_spoken_by_the_system_voice_exactly_once() {
-        let mut settings = Settings::default();
-        settings.voice_engine = VoiceEngine::Local;
+        let settings = Settings {
+            voice_engine: VoiceEngine::Local,
+            ..Settings::default()
+        };
         let before = spoken();
         let (speech, notice) = speak_with("Anything.", &settings, record, broken_local);
         assert!(matches!(speech, Speech::System));
@@ -821,8 +832,10 @@ mod tests {
 
     #[test]
     fn a_missing_local_model_never_reports_the_placeholder() {
-        let mut settings = Settings::default();
-        settings.voice_engine = VoiceEngine::Local;
+        let settings = Settings {
+            voice_engine: VoiceEngine::Local,
+            ..Settings::default()
+        };
         // The stub from Phase 1 is gone: whatever the engine says is what the notice shows.
         let (speech, notice) = speak_with("Anything.", &settings, record, broken_local);
         assert!(matches!(speech, Speech::System));
@@ -831,8 +844,10 @@ mod tests {
 
     #[test]
     fn nothing_to_say_says_nothing() {
-        let mut settings = Settings::default();
-        settings.voice_engine = VoiceEngine::Cloud;
+        let settings = Settings {
+            voice_engine: VoiceEngine::Cloud,
+            ..Settings::default()
+        };
         let before = spoken();
         let (speech, notice) = speak_with("  **  ", &settings, record, never_local);
         assert!(matches!(speech, Speech::System));
@@ -842,8 +857,10 @@ mod tests {
 
     #[test]
     fn the_voice_key_falls_back_to_the_cloud_then_the_chat_key() {
-        let mut settings = Settings::default();
-        settings.api_key = "chat".into();
+        let mut settings = Settings {
+            api_key: "chat".into(),
+            ..Settings::default()
+        };
         assert_eq!(
             settings.voice_key(),
             "chat",

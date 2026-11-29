@@ -42,7 +42,7 @@ static VOICE_HOOK: AtomicBool = AtomicBool::new(false);
 static VOICE_CONFIGURED: AtomicBool = AtomicBool::new(false);
 
 pub fn configure_voice(settings: &crate::llm::Settings) {
-    let enabled = std::path::Path::new(settings.whisper_model.trim()).is_file();
+    let enabled = crate::voice::model_dir_valid(std::path::Path::new(settings.canary_model.trim()));
     VOICE_CONFIGURED.store(enabled, Ordering::Release);
     if !enabled {
         return;
@@ -93,9 +93,9 @@ unsafe extern "system" fn voice_keys(code: i32, event: WPARAM, data: LPARAM) -> 
         return unsafe { CallNextHookEx(None, code, event, data) };
     }
     let key = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
-    if key.vkCode == u32::from(VK_V.0) {
-        if matches!(event.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) && down(VK_CONTROL) && down(VK_MENU)
-        {
+    let chord = crate::shortcuts::get().voice;
+    if key.vkCode == u32::from(chord.key) {
+        if matches!(event.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) && chord.mods_down() {
             VOICE_KEY.store(true, Ordering::Release);
             return LRESULT(1);
         }
@@ -126,7 +126,7 @@ impl Drop for Com {
     }
 }
 
-fn automation() -> windows::core::Result<IUIAutomation> {
+pub(crate) fn automation() -> windows::core::Result<IUIAutomation> {
     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
 }
 
@@ -346,31 +346,14 @@ fn field_value(element: &IUIAutomationElement) -> Option<String> {
     }
 }
 
-fn document_text(element: &IUIAutomationElement) -> Option<String> {
-    unsafe {
-        if element.CurrentIsPassword().ok()?.as_bool() {
-            return None;
-        }
-        let pattern: IUIAutomationTextPattern =
-            element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-        let text = pattern.DocumentRange().ok()?.GetText(4096).ok()?.to_string();
-        (!text.trim().is_empty()).then(|| text.trim().to_string())
-    }
-}
-
-/// What a watch session reads: the focused field's value, else its document text, else the
-/// selection. Pixels are only fetched when this comes back empty.
-pub(crate) fn focused_text() -> Option<String> {
-    let _com = Com::init().ok()?;
-    let uia = automation().ok()?;
-    let element = unsafe { uia.GetFocusedElement() }.ok()?;
-    field_value(&element)
-        .filter(|text| !text.trim().is_empty())
-        .or_else(|| document_text(&element))
-        .or_else(|| selected(&element).map(|selection| selection.text))
-}
+/// Caps the explicit text-snip OCR so a window dump cannot fill the prompt.
+const MAX_SCREEN_TEXT: usize = 1_400;
+const INSPECT_WIDTH: i32 = 560;
+const INSPECT_HEIGHT: i32 = 180;
 
 fn inspect(automation: &IUIAutomation, point: POINT) -> Result<Attachment, String> {
+    // Password protection is the one thing the image alone cannot express: never capture a
+    // protected field, even when the app exposes no other text.
     if let Ok(element) = unsafe { automation.ElementFromPoint(point) } {
         if unsafe { element.CurrentIsPassword() }
             .map_err(|e| e.to_string())?
@@ -379,28 +362,159 @@ fn inspect(automation: &IUIAutomation, point: POINT) -> Result<Attachment, Strin
             return Err("Protected fields cannot be inspected.".into());
         }
     }
-    let text = recognize_at(point).map_err(|e| format!("Screen OCR failed: {e}"))?;
-    if text.trim().is_empty() {
-        return Err("No readable text near the pointer.".into());
-    }
+    // A multimodal model reads layout, focus, icons, and colour from the crop; OCR text beside it
+    // was mostly a second, conflicting description of the same pixels. The marked crop is the
+    // attachment now.
+    let image = capture_at(point).and_then(|crop| screen_image(crop, point));
+    let Some(image) = image else {
+        return Err("No screen image at the pointer. Try again.".into());
+    };
     Ok(Attachment {
-        name: "Screen text".into(),
-        text,
-        image: None,
+        name: "Pointer image".into(),
+        text: String::new(),
+        image: Some(image),
     })
 }
 
-fn recognize_at(point: POINT) -> windows::core::Result<String> {
+/// The small, window-clipped region attached as the pointer image. Clipping keeps the app
+/// behind the window out when the pointer is near an edge.
+fn capture_at(point: POINT) -> Option<crate::screen::Frame> {
     let monitor = crate::follow::work_area(point, false).rcMonitor;
-    let width = 600.min(monitor.right - monitor.left).max(1);
-    let height = 200.min(monitor.bottom - monitor.top).max(1);
-    let x = (point.x - width / 2).clamp(monitor.left, (monitor.right - width).max(monitor.left));
-    let y = (point.y - height / 2).clamp(monitor.top, (monitor.bottom - height).max(monitor.top));
-    ocr_bgra(
-        &crate::screen::capture_bgra(x, y, width, height, width, height)?,
+    let area = window_rect_at(point)
+        .map(|window| clip_rect(monitor, window))
+        .unwrap_or(monitor);
+    if area.right - area.left < 20 || area.bottom - area.top < 20 {
+        return None;
+    }
+    let width = INSPECT_WIDTH.min(area.right - area.left).max(1);
+    let height = INSPECT_HEIGHT.min(area.bottom - area.top).max(1);
+    let x = (point.x - width / 2).clamp(area.left, (area.right - width).max(area.left));
+    let y = (point.y - height / 2).clamp(area.top, (area.bottom - height).max(area.top));
+    let pixels = crate::screen::capture_bgra(x, y, width, height, width, height).ok()?;
+    Some(crate::screen::Frame {
+        region: RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        },
         width,
         height,
-    )
+        pixels,
+    })
+}
+
+fn screen_image(crop: crate::screen::Frame, point: POINT) -> Option<crate::companion::Image> {
+    let mut pixels = crop.pixels;
+    mark_pointer(
+        &mut pixels,
+        crop.width,
+        crop.height,
+        (point.x - crop.region.left, point.y - crop.region.top),
+    );
+    crate::screen::Frame {
+        region: crop.region,
+        width: crop.width,
+        height: crop.height,
+        pixels,
+    }
+    .image()
+    .ok()
+}
+
+/// A small teal crosshair around the exact point, with a gap at the centre so it never covers
+/// the word being asked about.
+fn mark_pointer(pixels: &mut [u8], width: i32, height: i32, (x, y): (i32, i32)) {
+    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for step in 6..=12 {
+            let px = x + dx * step;
+            let py = y + dy * step;
+            if px < 0 || py < 0 || px >= width || py >= height {
+                continue;
+            }
+            let index = ((py * width + px) * 4) as usize;
+            if index + 4 <= pixels.len() {
+                pixels[index..index + 4].copy_from_slice(&[196, 209, 86, 255]);
+            }
+        }
+    }
+}
+
+/// The marked crop at a given point (the agent's `look_at_pointer`).
+pub(crate) fn inspect_point(point: POINT) -> Result<Attachment, String> {
+    let _com = Com::init().map_err(|error| format!("Couldn't start screen inspection: {error}"))?;
+    let automation =
+        automation().map_err(|error| format!("Couldn't start screen inspection: {error}"))?;
+    inspect(&automation, point)
+}
+
+/// The program and title of the top-level window under a point (not necessarily the one in front).
+pub(crate) fn foreground_at(point: POINT) -> (String, String) {
+    let Some(window) = root_window_at(point) else {
+        return (String::new(), String::new());
+    };
+    let mut title = [0u16; 512];
+    let length = unsafe { GetWindowTextW(window, &mut title) }.max(0) as usize;
+    let title = String::from_utf16_lossy(&title[..length.min(title.len())]);
+    (process_name(window).unwrap_or_default(), title.trim().chars().take(120).collect())
+}
+
+/// The pointer path used by the Ctrl+Alt+A chord and voice context: initialize COM locally,
+/// inspect the current cursor, and return the marked crop.
+pub(crate) fn inspect_at_cursor() -> Result<Attachment, String> {
+    let _com = Com::init().map_err(|error| format!("Couldn't start screen inspection: {error}"))?;
+    let automation =
+        automation().map_err(|error| format!("Couldn't start screen inspection: {error}"))?;
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.map_err(|error| error.to_string())?;
+    inspect(&automation, point)
+}
+
+/// The root window under the pointer. Clipping the crop to it keeps the app behind Nova out of
+/// the context when the pointer is near a window edge.
+fn root_window_at(point: POINT) -> Option<HWND> {
+    unsafe {
+        let window = WindowFromPoint(point);
+        if window.is_invalid() {
+            return None;
+        }
+        let root = GetAncestor(window, GA_ROOT);
+        Some(if root.is_invalid() { window } else { root })
+    }
+}
+
+fn window_rect_at(point: POINT) -> Option<RECT> {
+    let window = root_window_at(point)?;
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    usable(&rect).then_some(rect)
+}
+
+fn clip_rect(bounds: RECT, other: RECT) -> RECT {
+    RECT {
+        left: bounds.left.max(other.left),
+        top: bounds.top.max(other.top),
+        right: bounds.right.min(other.right),
+        bottom: bounds.bottom.min(other.bottom),
+    }
+}
+
+fn tidy_screen_text(text: &str) -> String {
+    text.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn capped_screen_text(text: &str) -> String {
+    let text = tidy_screen_text(text);
+    if text.chars().count() <= MAX_SCREEN_TEXT {
+        return text;
+    }
+    let mut cut = text.chars().take(MAX_SCREEN_TEXT).collect::<String>();
+    cut.push('…');
+    cut
 }
 
 pub(crate) fn ocr_bgra(bytes: &[u8], width: i32, height: i32) -> windows::core::Result<String> {
@@ -417,85 +531,30 @@ pub(crate) fn ocr_bgra(bytes: &[u8], width: i32, height: i32) -> windows::core::
     Ok(engine.RecognizeAsync(&bitmap)?.join()?.Text()?.to_string())
 }
 
-/// One recognized line with the rectangle it occupies, in the same pixel space as the capture
-/// it came from. This is what turns a `find: "Save"` mark into a place on the screen.
-pub(crate) struct OcrLineBox {
-    pub text: String,
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-pub(crate) fn ocr_lines_bgra(
-    bytes: &[u8],
-    width: i32,
-    height: i32,
-) -> windows::core::Result<Vec<OcrLineBox>> {
-    let _com = Com::init()?;
-    let writer = DataWriter::new()?;
-    writer.WriteBytes(bytes)?;
-    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
-        &writer.DetachBuffer()?,
-        BitmapPixelFormat::Bgra8,
-        width,
-        height,
-    )?;
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
-    let result = engine.RecognizeAsync(&bitmap)?.join()?;
-    let mut lines = Vec::new();
-    for line in result.Lines()? {
-        let text = line.Text()?.to_string();
-        let mut bounds: Option<RECT> = None;
-        for word in line.Words()? {
-            let rect = word.BoundingRect()?;
-            let (left, top) = (rect.X as i32, rect.Y as i32);
-            let (right, bottom) = ((rect.X + rect.Width) as i32, (rect.Y + rect.Height) as i32);
-            bounds = Some(match bounds {
-                None => RECT { left, top, right, bottom },
-                Some(b) => RECT {
-                    left: b.left.min(left),
-                    top: b.top.min(top),
-                    right: b.right.max(right),
-                    bottom: b.bottom.max(bottom),
-                },
-            });
-        }
-        if let Some(b) = bounds {
-            lines.push(OcrLineBox {
-                text,
-                x: b.left,
-                y: b.top,
-                w: (b.right - b.left).max(1),
-                h: (b.bottom - b.top).max(1),
-            });
-        }
-    }
-    Ok(lines)
-}
-
 /// What Nova grounds an answer in: the app and window in front, then the local time. Empty when
 /// Windows will not say — an elevated or title-less window is a fair reason to ground nothing,
 /// and every caller treats "" as "no grounding".
 pub fn live_state() -> String {
-    let mut parts = Vec::new();
-    unsafe {
-        let foreground = GetForegroundWindow();
-        if !foreground.is_invalid() {
-            if let Some(app) = process_name(foreground) {
-                parts.push(app);
-            }
-            let mut title = [0u16; 512];
-            let length = GetWindowTextW(foreground, &mut title).max(0) as usize;
-            let title = String::from_utf16_lossy(&title[..length.min(title.len())]);
-            if !title.trim().is_empty() {
-                parts.push(title.trim().to_string());
-            }
-        }
-        parts.push(stamp(GetLocalTime()));
-    }
+    let (app, title) = foreground();
+    let mut parts: Vec<String> = [app, title].into_iter().filter(|part| !part.is_empty()).collect();
+    parts.push(stamp(unsafe { GetLocalTime() }));
     // A window title can be a page of its own; one short line is all a prompt needs.
     parts.join(" · ").chars().take(200).collect()
+}
+
+/// The program name and trimmed title of the window in front; blank parts when Windows will
+/// not say.
+pub fn foreground() -> (String, String) {
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_invalid() {
+            return (String::new(), String::new());
+        }
+        let mut title = [0u16; 512];
+        let length = GetWindowTextW(window, &mut title).max(0) as usize;
+        let title = String::from_utf16_lossy(&title[..length.min(title.len())]);
+        (process_name(window).unwrap_or_default(), title.trim().to_string())
+    }
 }
 
 /// The executable name behind a window. `None` for a protected or already-exiting process,
@@ -665,7 +724,7 @@ fn caret(automation: &IUIAutomation) -> Option<Caret> {
     }
 }
 
-fn type_text(text: &str) -> Result<(), String> {
+pub(crate) fn type_text(text: &str) -> Result<(), String> {
     let inputs: Vec<_> = text
         .encode_utf16()
         .flat_map(|unit| {
@@ -766,6 +825,7 @@ fn run(window: WebviewWindow) {
     let mut clipboard = arboard::Clipboard::new().ok();
     let mut seq = unsafe { GetClipboardSequenceNumber() };
     let mut last_inspect = None;
+    let mut inspected_this_hold = false;
     let mut last_selection = None;
     let mut dismissed_selection = None;
     let mut last_selection_check = Instant::now();
@@ -822,7 +882,7 @@ fn run(window: WebviewWindow) {
         };
         // Polling the chord as well keeps push-to-talk working when the keyboard hook could
         // not be installed; the hook only adds the swallow.
-        let chord = down(VK_CONTROL) && down(VK_MENU) && down(VK_V);
+        let chord = crate::shortcuts::get().voice.held();
         let recording = visible
             && voice_configured
             && (mouse_held || chord || VOICE_KEY.load(Ordering::Acquire));
@@ -895,7 +955,7 @@ fn run(window: WebviewWindow) {
             }
         }
 
-        let complete = visible && down(VK_CONTROL) && down(VK_MENU) && down(VK_G);
+        let complete = visible && crate::shortcuts::get().generate.held();
         if complete
             && !complete_down
             && foreground != own
@@ -991,10 +1051,19 @@ fn run(window: WebviewWindow) {
             if last_inspect != Some((point.x, point.y)) {
                 last_inspect = Some((point.x, point.y));
                 let result = inspect(&uia, point);
-                let _ = window.emit("nova-inspect", result);
+                // The first successful look in an Alt hold becomes a description request. Later
+                // points while Alt stays down only replace the attached crop, so moving around
+                // does not fire a model call for every pixel.
+                if !inspected_this_hold && result.is_ok() {
+                    inspected_this_hold = true;
+                    let _ = window.emit("nova-inspect-auto", result);
+                } else {
+                    let _ = window.emit("nova-inspect", result);
+                }
             }
         } else if !down(VK_MENU) {
             last_inspect = None;
+            inspected_this_hold = false;
         }
         let escape = down(VK_ESCAPE);
         if escape && !escape_down {
@@ -1006,6 +1075,8 @@ fn run(window: WebviewWindow) {
                 // The answer bubble lives in the same window, which is never focusable, so Esc has
                 // to be noticed here and forwarded or it only reaches the app behind Nova.
                 None => {
+                    // Esc also stops computer use between steps.
+                    crate::computer::stop();
                     let _ = window.emit("nova-dismiss", ());
                 }
             }
@@ -1201,6 +1272,9 @@ const CLSID_SP_VOICE: u128 = 0x96749377_3391_11d2_9ee3_00c04f797396;
 /// Only success is cached: a voice that was unavailable once (none installed yet, a transient COM
 /// error) has to be retried, not remembered as broken for the rest of the session.
 static SPEAKER: std::sync::OnceLock<std::sync::mpsc::Sender<String>> = std::sync::OnceLock::new();
+/// The Windows voice is mid-sentence. Polled by the voice thread, read by "keep listening" and
+/// the wake word, which must not open the mic over Nova's own voice.
+pub(crate) static SYSTEM_SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Opt-in text to speech. A failure only ever costs the audio, never the reply.
 pub(crate) fn speak(text: &str) -> Result<(), String> {
@@ -1249,7 +1323,19 @@ fn start_speaker() -> Result<std::sync::mpsc::Sender<String>, String> {
             }
         };
         let _ = ready.send(Ok(()));
-        for sentence in queue {
+        loop {
+            let sentence = match queue.recv_timeout(std::time::Duration::from_millis(150)) {
+                Ok(sentence) => sentence,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let mut status = windows::Win32::Media::Speech::SPVOICESTATUS::default();
+                    let speaking = unsafe { voice.GetStatus(&mut status, std::ptr::null_mut()) }.is_ok()
+                        && status.dwRunningState & 2 != 0; // SPRS_IS_SPEAKING
+                    SYSTEM_SPEAKING.store(speaking, std::sync::atomic::Ordering::Release);
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            SYSTEM_SPEAKING.store(!sentence.is_empty(), std::sync::atomic::Ordering::Release);
             if sentence.is_empty() {
                 // Purge: cancel everything the voice is saying or has queued.
                 let _ = unsafe { voice.Speak(windows::core::PCWSTR::null(), 1 | 2, None) };
@@ -1403,6 +1489,59 @@ mod tests {
         assert!(!still_selected("const total = 1;", Some("something else")));
         assert!(!still_selected("const total = 1;", None));
         assert!(!still_selected("", Some("")));
+    }
+
+    #[test]
+    fn the_pointer_marker_marks_the_point_without_covering_it() {
+        let (width, height) = (32, 32);
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        mark_pointer(&mut pixels, width, height, (16, 16));
+        let at = |x: i32, y: i32| {
+            let index = ((y * width + x) * 4) as usize;
+            &pixels[index..index + 4]
+        };
+        assert_eq!(at(16, 16), [0, 0, 0, 0], "the pointed word stays visible");
+        assert_eq!(at(16 + 12, 16), [196, 209, 86, 255], "a tick marks the point");
+        assert_eq!(at(16 - 12, 16), [196, 209, 86, 255]);
+        assert_eq!(at(16, 16 + 12), [196, 209, 86, 255]);
+        assert_eq!(at(16, 16 - 12), [196, 209, 86, 255]);
+        // A pointer near the edge is clipped, never an out-of-bounds write.
+        mark_pointer(&mut pixels, width, height, (1, 1));
+        mark_pointer(&mut pixels, width, height, (-20, 40));
+    }
+
+    #[test]
+    fn the_pointer_crop_encodes_as_a_png_with_the_marker() {
+        let (width, height) = (32, 32);
+        let frame = crate::screen::Frame {
+            region: RECT { left: 100, top: 200, right: 132, bottom: 232 },
+            width,
+            height,
+            pixels: vec![0u8; (width * height * 4) as usize],
+        };
+        let image = screen_image(frame, POINT { x: 116, y: 216 }).expect("crop image");
+        assert_eq!(image.mime, "image/png");
+        assert!(!image.data.is_empty());
+    }
+
+    #[test]
+    fn text_snip_ocr_is_tidied_and_capped() {
+        let capped = capped_screen_text(&"word ".repeat(1_000));
+        assert_eq!(capped.chars().count(), MAX_SCREEN_TEXT + 1);
+        assert!(capped.ends_with('…'));
+        assert_eq!(tidy_screen_text("  a   b \n\n c "), "a b\nc");
+    }
+
+    #[test]
+    fn the_crop_is_clipped_to_the_window_under_the_pointer() {
+        let clipped = clip_rect(
+            RECT { left: 0, top: 0, right: 100, bottom: 100 },
+            RECT { left: 20, top: 30, right: 200, bottom: 40 },
+        );
+        assert_eq!(
+            (clipped.left, clipped.top, clipped.right, clipped.bottom),
+            (20, 30, 100, 40)
+        );
     }
 
     #[test]

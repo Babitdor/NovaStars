@@ -6,11 +6,11 @@ use serde::Serialize;
 
 #[derive(Serialize)]
 pub struct Page {
-    body: String,
-    html: bool,
+    pub(crate) body: String,
+    pub(crate) html: bool,
 }
 
-fn public_address(ip: IpAddr) -> bool {
+pub(crate) fn public_address(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
@@ -37,12 +37,14 @@ fn public_address(ip: IpAddr) -> bool {
 
 #[tauri::command]
 pub async fn read_link(url: String) -> Result<Page, String> {
-    tauri::async_runtime::spawn_blocking(move || read(&url))
+    tauri::async_runtime::spawn_blocking(move || fetch(&url))
         .await
         .map_err(|error| error.to_string())?
 }
 
-fn read(url: &str) -> Result<Page, String> {
+/// The validated fetch shared by the drop-a-link path and the agent's `web_fetch` tool. Scheme,
+/// port, DNS, redirect, timeout, and body limits are enforced here, once.
+pub(crate) fn fetch(url: &str) -> Result<Page, String> {
     if url.len() > 8192 {
         return Err("The link is too long.".into());
     }
@@ -140,6 +142,6 @@ mod tests {
             assert!(!public_address(blocked.parse().unwrap()), "{blocked}");
         }
         assert!(public_address("8.8.8.8".parse().unwrap()));
-        assert!(read("http://127.0.0.1").is_err());
+        assert!(fetch("http://127.0.0.1").is_err());
     }
 }

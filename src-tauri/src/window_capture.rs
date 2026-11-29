@@ -71,10 +71,15 @@ pub async fn share_window(app: AppHandle) -> Result<Option<String>, String> {
         .DisplayName()
         .map_err(|error| error.to_string())?
         .to_string();
-    app.state::<crate::screen::ScreenState>()
-        .lock()
-        .map_err(|error| error.to_string())?
-        .shared_window = Some(item);
+    {
+        let state = app.state::<crate::screen::ScreenState>();
+        let mut state = state.lock().map_err(|error| error.to_string())?;
+        // A window replaces the display region rather than sitting beside it.
+        state.shared = None;
+        state.shared_window = Some(item);
+    }
+    // Changing the source ends any watch that was following the old one.
+    crate::screen::stop_watch(&app);
     Ok(Some(name))
 }
 

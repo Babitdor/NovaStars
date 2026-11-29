@@ -24,7 +24,8 @@ No published pairing builds on Windows, so the crate is vendored and patched.
    `coreml`/`cuda` features are dropped because Nova speaks on CPU only.
 2. **Environment** — rc.15 requires `Session::builder(&Environment)` and allows one environment
    per process, while `build_and_probe_session` can build a session more than once. The
-   environment is now built once into a `OnceLock` and shared.
+   environment is now built once in `vendor/nova-onnx-env` and shared with the Canary dictation
+   model, so the two never race `ort::init()`.
 3. **Execution providers** — the macOS CoreML and CUDA/DirectML branches are removed; this fork
    registers no hardware EPs and always speaks on CPU. `KOKORO_ORT_PROVIDER` is accepted but
    only logged.

@@ -5,16 +5,16 @@
 //! file publishes), so a truncated or tampered download never reaches settings.json. Re-pin them
 //! from the repo's tree API if the commit ever moves.
 
+use crate::download::{fetch, Checksum};
 use crate::llm::Settings;
-use crate::whisper_install::{fetch, Checksum};
 use std::path::{Path, PathBuf};
 use tauri::AppHandle;
 
-/// The Kokoro download reports on its own event so it never overwrites the whisper progress line.
+/// The Kokoro download reports on its own event so it never overwrites the dictation line.
 const EVENT: &str = "nova-kokoro";
 
-/// The official ONNX export of Kokoro v1.0. `resolve/main` follows the branch the way whisper's
-/// pinned release tag follows its build.
+/// The official ONNX export of Kokoro v1.0. `resolve/main` follows the branch the way Canary's
+/// pinned model folder follows its export.
 const BASE: &str = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main";
 
 /// int8 quantization is the smallest CPU-native variant: 92 361 116 bytes (88 MiB). The f16

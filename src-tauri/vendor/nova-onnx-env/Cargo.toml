@@ -1,0 +1,9 @@
+[package]
+name = "nova-onnx-env"
+version = "0.1.0"
+edition = "2021"
+description = "The one ONNX Runtime environment Nova's in-process models share"
+license = "MIT"
+
+[dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["ndarray"] }

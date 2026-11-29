@@ -2,14 +2,14 @@ import { useEffect, useRef, useState, useCallback, type DragEvent } from "react"
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCompanion, type Attachment } from "./Companion";
-import { playAudio, type Speech } from "./audio";
 import { NovaAvatar, type Emotion } from "./NovaAvatar";
+import { SettingsPanel, DEFAULT_SETTINGS, LOOKS, type Settings } from "./Settings";
+import { Onboarding } from "./Onboarding";
 // Icons are decoration; the label beside them is what a screen reader and the smoke test read.
 import { Icon, Pin, Crosshair, SettingsIcon, MessageSquare, ListChecks, Check, Scissors, Sparkles,
-  Activity, Download, Save, TriangleAlert, Plus, X } from "./icons";
+  TriangleAlert } from "./icons";
 
 type Mode = "follow" | "pin";
-type Provider = "openai" | "ollama";
 
 type TaskStep = { id: number; text: string; done: boolean };
 
@@ -20,75 +20,10 @@ type TaskState = {
   note: string | null;
 };
 
-type Settings = {
-  provider: Provider;
-  base_url: string;
-  model: string;
-  api_key: string;
-  local_base_url: string;
-  local_model: string;
-  local_vision_model: string;
-  cloud_base_url: string;
-  cloud_model: string;
-  cloud_api_key: string;
-  whisper_cli: string;
-  whisper_model: string;
-  speak_replies: boolean;
-  voice_engine: "system" | "local" | "cloud";
-  voice_cloud: "openai" | "gemini" | "openrouter";
-  voice_name: string;
-  voice_cloud_model: string;
-  voice_api_key: string;
-  kokoro_model: string;
-  kokoro_voices_dir: string;
-  voice_local_name: string;
-  custom_actions: { label: string; prompt: string }[];
-  grounding: boolean;
-  second_brain: string;
-  allow_actions: boolean;
-  skip_allow: boolean;
-};
-
 type View = { mode: Mode; paused: boolean; task: TaskState };
 
 const EMPTY_TASK: TaskState = { goal: "", steps: [], cursor: 0, note: null };
 
-const PROVIDER_DEFAULTS: Record<Provider, Settings> = {
-  openai: {
-    provider: "openai",
-    base_url: "https://api.openai.com/v1",
-    model: "gpt-4o-mini",
-    api_key: "",
-    local_base_url: "http://localhost:11434",
-    local_model: "qwen3.5:0.8b",
-    local_vision_model: "qwen3.5:0.8b",
-    cloud_base_url: "", cloud_model: "", cloud_api_key: "",
-    whisper_cli: "",
-    whisper_model: "",
-    speak_replies: false,
-    voice_engine: "system", voice_cloud: "openai", voice_name: "", voice_cloud_model: "", voice_api_key: "",
-    kokoro_model: "", kokoro_voices_dir: "", voice_local_name: "af_heart",
-    custom_actions: [], grounding: true,
-    second_brain: "", allow_actions: false, skip_allow: false,
-  },
-  ollama: {
-    provider: "ollama",
-    base_url: "http://localhost:11434",
-    model: "llama3.1",
-    api_key: "",
-    local_base_url: "http://localhost:11434",
-    local_model: "qwen3.5:0.8b",
-    local_vision_model: "qwen3.5:0.8b",
-    cloud_base_url: "", cloud_model: "", cloud_api_key: "",
-    whisper_cli: "",
-    whisper_model: "",
-    speak_replies: false,
-    voice_engine: "system", voice_cloud: "openai", voice_name: "", voice_cloud_model: "", voice_api_key: "",
-    kokoro_model: "", kokoro_voices_dir: "", voice_local_name: "af_heart",
-    custom_actions: [], grounding: true,
-    second_brain: "", allow_actions: false, skip_allow: false,
-  },
-};
 
 export default function App() {
   const [task, setTask] = useState<TaskState>(EMPTY_TASK);
@@ -98,20 +33,9 @@ export default function App() {
   const [mode, setMode] = useState<Mode>("follow");
   const [paused, setPaused] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [settings, setSettings] = useState<Settings>(PROVIDER_DEFAULTS.openai);
+  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [saved, setSaved] = useState(false);
-  const [providerTest, setProviderTest] = useState("");
-  const [testingProvider, setTestingProvider] = useState(false);
-  // A voice that could not speak says why here, next to the engine that was chosen.
-  const [voiceNotice, setVoiceNotice] = useState("");
-  const [testingVoice, setTestingVoice] = useState(false);
-  // What the notes folder resolves to, shown next to its Check / Create buttons.
-  const [brainLines, setBrainLines] = useState<string[]>([]);
-  const [checkingBrain, setCheckingBrain] = useState(false);
-  // First-run voice download; logs { step, done, total } on "nova-whisper" while it runs.
-  const [download, setDownload] = useState<{ step: string; done: number; total: number } | null>(null);
-  // Same shape for the local Kokoro voice, on its own event so the two never overwrite each other.
-  const [kokoroDownload, setKokoroDownload] = useState<{ step: string; done: number; total: number } | null>(null);
+  const [touring, setTouring] = useState(false);
   // Collapsed dot (default) vs. the panel it opens into.
   const [open, setOpen] = useState(false);
   const [compact, setCompact] = useState(false);
@@ -126,13 +50,18 @@ export default function App() {
   }, []);
   // The user's chips live in settings.json, so the panel passes them in rather than reading the
   // file a second time; Provider switching carries them across (see pickProvider).
-  const companion = useCompanion(openCompanion, settings.custom_actions);
+  const companion = useCompanion(openCompanion, settings.custom_actions, settings, (route) => {
+    // Saved at once (no Save click needed) and kept in this state so a later Save can't undo it.
+    setSettings((current) => ({ ...current, route: route as Settings["route"] }));
+    void invoke("set_route", { route }).catch(() => {});
+  });
   // The arc and the answer bubble share the frozen window. Neither may depend on `busy`: the
   // bubble has to stay put while its own question is being answered.
   // A running answer keeps its window even if you pause; the arc does not.
   const radial = !open && Boolean(companion.selection || companion.bubble)
     && (!paused || Boolean(companion.bubble));
-  const width = companion.bubble ? (companion.bubble.wide ? 360 : 300) : radial ? 228 : compact ? 310 : 360;
+  const width = companion.bubble ? (companion.bubble.wide ? 360 : 300) : radial ? 228 : compact ? 310
+    : open && (showSettings || touring) ? 600 : 360;
 
   useEffect(() => {
     invoke<View>("get_view")
@@ -142,74 +71,19 @@ export default function App() {
         setPaused(v.paused);
       })
       .catch(() => {});
-    invoke<Settings>("load_settings").then(setSettings).catch(() => {});
+    invoke<Settings>("load_settings").then((raw) => {
+      const loaded = { ...DEFAULT_SETTINGS, ...raw, onboarded: raw.onboarded ?? false };
+      setSettings(loaded);
+      if (!loaded.onboarded) { setTouring(true); setOpen(true); }
+    }).catch(() => {});
     const un = listen<{ mode: Mode; paused: boolean }>("nova-state", (e) => {
       setMode(e.payload.mode);
       setPaused(e.payload.paused);
     });
-    const progress = listen<{ step: string; done: number; total: number }>("nova-whisper", (e) => {
-      setDownload(e.payload);
-    });
-    const kokoroProgress = listen<{ step: string; done: number; total: number }>("nova-kokoro", (e) => {
-      setKokoroDownload(e.payload);
-    });
-    // A fallback is the only thing the dispatcher announces: by then the Windows voice has spoken.
-    const fallback = listen<{ engine: string; message: string }>("nova-speech", (e) => {
-      setVoiceNotice(e.payload.message);
-    });
     return () => {
       un.then((f) => f());
-      progress.then((f) => f());
-      kokoroProgress.then((f) => f());
-      fallback.then((f) => f());
     };
   }, []);
-
-  // Fetches the model and whisper.cpp itself, so push-to-talk works on a machine with nothing
-  // installed. The command writes settings.json, so the panel only has to show the new paths.
-  const downloadVoice = useCallback(async () => {
-    setDownload({ step: "starting", done: 0, total: 0 });
-    setError(null);
-    try {
-      setSettings(await invoke<Settings>("download_whisper"));
-      setSaved(true);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setDownload(null);
-    }
-  }, []);
-
-  // Fetches the Kokoro model and voice packs so replies can be read offline. The command writes
-  // settings.json; the local engine picks the new paths up from there on its next speak.
-  const downloadKokoro = useCallback(async () => {
-    setKokoroDownload({ step: "starting", done: 0, total: 0 });
-    setVoiceNotice("");
-    try {
-      setSettings(await invoke<Settings>("download_kokoro"));
-      setSaved(true);
-    } catch (e) {
-      setVoiceNotice(String(e));
-    } finally {
-      setKokoroDownload(null);
-    }
-  }, []);
-
-  // The engine reads settings.json, so the test saves what is on screen first: otherwise a freshly
-  // typed key would not be the one that speaks. It needs no reply, only the panel.
-  const testVoice = useCallback(async () => {
-    setTestingVoice(true);
-    setVoiceNotice("");
-    try {
-      await invoke("save_settings", { settings });
-      playAudio(await invoke<Speech | null>("speak_text", { text: "This is how Nova will read your replies." }));
-      setSaved(true);
-    } catch (e) {
-      setVoiceNotice(String(e));
-    } finally {
-      setTestingVoice(false);
-    }
-  }, [settings]);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const dropVersion = useRef(0);
@@ -272,98 +146,66 @@ export default function App() {
     invoke("set_mode", { mode: mode === "follow" ? "pin" : "follow" }).catch(() => {});
   };
 
-  const pickProvider = (provider: Provider) => {
-    const applyDefaults = (defaults: Settings) => setSettings((current) => ({
-      ...defaults,
-      local_base_url: current.local_base_url,
-      local_model: current.local_model,
-      local_vision_model: current.local_vision_model,
-      cloud_base_url: current.cloud_base_url || (current.provider === "openai" ? current.base_url : ""),
-      cloud_model: current.cloud_model || (current.provider === "openai" ? current.model : ""),
-      cloud_api_key: current.cloud_api_key || (current.provider === "openai" && !current.cloud_base_url ? current.api_key : ""),
-      whisper_cli: current.whisper_cli,
-      whisper_model: current.whisper_model,
-      speak_replies: current.speak_replies,
-      // The voice is a choice of its own: switching chat provider must not silently reset it.
-      voice_engine: current.voice_engine,
-      voice_cloud: current.voice_cloud,
-      voice_name: current.voice_name,
-      voice_cloud_model: current.voice_cloud_model,
-      voice_api_key: current.voice_api_key,
-      kokoro_model: current.kokoro_model,
-      kokoro_voices_dir: current.kokoro_voices_dir,
-      voice_local_name: current.voice_local_name,
-      // The user's own buttons and the grounding switch are theirs, not the provider's.
-      custom_actions: current.custom_actions,
-      grounding: current.grounding,
-      // The notes folder and its safety switches belong to the user too.
-      second_brain: current.second_brain,
-      allow_actions: current.allow_actions,
-      skip_allow: current.skip_allow,
-    }));
-    invoke<Settings>("provider_defaults", { provider })
-      .then(applyDefaults)
-      .catch(() => applyDefaults(PROVIDER_DEFAULTS[provider]));
-  };
-
-  const saveSettings = async () => {
+  const saveSettings = async (next: Settings = settings) => {
     try {
-      await invoke("save_settings", { settings });
+      await invoke("save_settings", { settings: next });
+      setSettings(next);
       setSaved(true);
       setShowSettings(false);
+      setTouring(false);
       setError(null);
+      companion.refreshMemory();
       setTimeout(() => setSaved(false), 1200);
     } catch (e) {
       setError(String(e));
     }
   };
 
-  const checkProvider = async (cloud: boolean) => {
-    setTestingProvider(true);
-    setProviderTest(cloud ? "Testing cloud…" : "Testing Ollama…");
-    try {
-      const result = await invoke<{ model: string; text: string }>("test_provider", { settings, cloud });
-      setProviderTest(`${result.model} replied: ${result.text}`);
-    } catch (error) {
-      setProviderTest(String(error));
-    } finally {
-      setTestingProvider(false);
-    }
-  };
-
-  // Check resolves the folder as-is; Create makes the starter layout without ever overwriting.
-  // Neither saves: the path itself is saved with the rest of the form.
-  const checkBrain = async (create: boolean) => {
-    setCheckingBrain(true);
-    setBrainLines([]);
-    try {
-      setBrainLines(await invoke<string[]>(create ? "brain_create" : "brain_check", {
-        path: settings.second_brain,
-      }));
-    } catch (error) {
-      setBrainLines([String(error)]);
-    } finally {
-      setCheckingBrain(false);
-    }
-  };
-
-  // One row per custom action: edited in place, saved with the rest of the form on Save.
-  const editAction = (index: number, patch: Partial<{ label: string; prompt: string }>) => setSettings({
-    ...settings,
-    custom_actions: settings.custom_actions.map((action, i) => (i === index ? { ...action, ...patch } : action)),
-  });
-
   const statusLabel = paused ? "Paused" : mode === "follow" ? "Following" : "Pinned";
   const finished = task.goal !== "" && current === null;
   const doneCount = task.steps.filter((s) => s.done).length;
-  const orbState = companion.recording ? "listening" : busy || companion.working ? "working"
-    : companion.busy ? "thinking" : paused ? "paused" : companion.ready ? "ready" : "idle";
-  const emotion: Emotion = busy || companion.working ? "working"
+  // Happy is a short reaction to a fresh answer, not a permanent mood.
+  // The face follows what Nova just said: a grin for good news, a frown for bad, briefly.
+  const [mood, setMood] = useState<Emotion | null>(null);
+  useEffect(() => {
+    if (companion.replyId === 0) return;
+    const sad = /(sorry|unfortunately|can't|cannot|couldn't|failed|error|unable|not able)/i.test(companion.lastReply.slice(0, 400));
+    setMood(sad ? "concerned" : "happy");
+    const timer = window.setTimeout(() => setMood(null), 2500);
+    return () => window.clearTimeout(timer);
+  }, [companion.replyId]);
+  const happy = mood === "happy";
+
+  // A look tints every avatar in this window.
+  useEffect(() => {
+    document.documentElement.style.setProperty("--look-filter", LOOKS.find((l) => l.id === settings.look)?.filter ?? "none");
+  }, [settings.look]);
+
+  // The agent can add a connection to settings.json; pick it up so Setup doesn't save over it.
+  useEffect(() => {
+    const un = listen("nova-settings-changed", () => { void invoke<Settings>("load_settings").then((raw) => setSettings({ ...DEFAULT_SETTINGS, ...raw }), () => {}); });
+    // Computer use: the panel was covering what Nova has to click, so it folds back to the dot.
+    const collapse = listen("nova-collapse", () => { setCompact(false); setOpen(false); });
+    return () => { void un.then((f) => f()); void collapse.then((f) => f()); };
+  }, []);
+
+  // Tools are "working"; waiting without a tool is "thinking". toolLine can outlive the request,
+  // so it only counts while the request is actually in flight.
+  const agentWorking = companion.working || (companion.busy && Boolean(companion.toolLine));
+  const orbState = companion.recording ? "listening"
+    : busy || agentWorking ? "working"
     : companion.busy ? "thinking"
-    : error || companion.error ? "concerned"
+    : paused ? "paused"
+    : companion.ready ? "ready"
+    : "idle";
+  const emotion: Emotion = companion.recording || companion.live === "listening" ? "listening"
+    : companion.live === "speaking" ? "happy"
+    : companion.live === "thinking" || companion.live === "connecting" ? "thinking"
+    : mood === "concerned" || error || companion.error ? "concerned"
+    : busy || agentWorking ? "working"
+    : companion.busy ? "thinking"
     : paused ? "idle"
-    : companion.recording ? "listening"
-    : companion.ready || saved ? "happy"
+    : happy || saved || (companion.ready && companion.bubble) ? "happy"
     : open && !showSettings && tab === "companion" ? "listening"
     : "idle";
 
@@ -430,7 +272,12 @@ export default function App() {
     role={companion.bubble ? undefined : "toolbar"}
     aria-label={companion.bubble ? "Nova's answer" : "Actions for selected text"}
     onPointerEnter={() => setHovering(true)} onPointerLeave={() => setHovering(false)}>
-    <span className="arc-center" aria-hidden="true"><NovaAvatar emotion={companion.busy ? "thinking" : "listening"} /></span>
+    <span className="arc-center" aria-hidden="true"><NovaAvatar emotion={
+      companion.bubble?.failed ? "concerned"
+        : companion.busy ? (agentWorking ? "working" : "thinking")
+        : companion.bubble ? "happy"
+        : "listening"
+    } /></span>
     {companion.bubble ? companion.bubbleView : companion.selectionActions.map(([action, label], index) => <button key={action}
       className={`arc-bubble arc-bubble-${index}`}
       onClick={() => companion.runSelection(action)}>{label}</button>)}
@@ -443,7 +290,7 @@ export default function App() {
         onClick={() => openCompanion()}
         onWheel={wheel}
         {...drag}
-        title="NovaStars · Ctrl+Alt+Space"
+        title="NovaStars · Ctrl+Alt+N"
         aria-label={companion.busy ? "Nova is thinking. Open companion" : "Open NovaStars"}
       >
         <span className="avatar-coin">
@@ -498,7 +345,7 @@ export default function App() {
         </div>
       </header>
 
-      {!showSettings && <nav className="tab-row" aria-label="Nova tools">
+      {!showSettings && !touring && <nav className="tab-row" aria-label="Nova tools">
         <button className="tab" aria-pressed={tab === "companion"} onClick={() => setTab("companion")}>
           <Icon icon={MessageSquare} />Companion
         </button>
@@ -507,233 +354,10 @@ export default function App() {
         </button>
       </nav>}
 
-      {showSettings ? (
-        <div className="settings">
-          <label>Quick actions</label>
-          {settings.custom_actions.map((action, index) => (
-            <div className="action-editor" key={index}>
-              <input
-                className="task-input"
-                aria-label={`Action ${index + 1} label`}
-                placeholder="Chip label"
-                maxLength={24}
-                value={action.label}
-                onChange={(e) => editAction(index, { label: e.target.value })}
-              />
-              <input
-                className="task-input"
-                aria-label={`Action ${index + 1} prompt`}
-                placeholder="Instruction to send"
-                maxLength={500}
-                value={action.prompt}
-                onChange={(e) => editAction(index, { prompt: e.target.value })}
-              />
-              <button
-                className="ghost"
-                aria-label={`Remove action ${index + 1}`}
-                onClick={() => setSettings({
-                  ...settings,
-                  custom_actions: settings.custom_actions.filter((_, i) => i !== index),
-                })}
-              >
-                <Icon icon={X} />
-              </button>
-            </div>
-          ))}
-          {settings.custom_actions.length < 8 && (
-            <button className="secondary add-action" onClick={() => setSettings({
-              ...settings,
-              custom_actions: [...settings.custom_actions, { label: "", prompt: "" }],
-            })}>
-              <Icon icon={Plus} />Add action
-            </button>
-          )}
-          {/* Grounding sends the window in front to the provider in Cloud mode, so it is a switch
-              the user can see and turn off rather than a hidden default. */}
-          <label className="setting-toggle">
-            <input
-              type="checkbox"
-              checked={settings.grounding}
-              onChange={(e) => setSettings({ ...settings, grounding: e.target.checked })}
-            />
-            Ground answers in the app in front
-          </label>
-          <label>Second brain · notes folder</label>
-          <input
-            aria-label="Notes folder"
-            className="task-input"
-            placeholder="Path to your notes (blank = off)"
-            value={settings.second_brain}
-            onChange={(e) => setSettings({ ...settings, second_brain: e.target.value })}
-          />
-          <div className="row">
-            <button className="secondary" disabled={checkingBrain || !settings.second_brain.trim()}
-              onClick={() => void checkBrain(false)}>
-              Check
-            </button>
-            <button className="secondary" disabled={checkingBrain || !settings.second_brain.trim()}
-              onClick={() => void checkBrain(true)}>
-              Create starter notes
-            </button>
-          </div>
-          {brainLines.length > 0 && (
-            <div className="note" role="status">{brainLines.join(" · ")}</div>
-          )}
-          <label className="setting-toggle">
-            <input
-              type="checkbox"
-              checked={settings.allow_actions}
-              onChange={(e) => setSettings({
-                ...settings,
-                allow_actions: e.target.checked,
-                // Skipping confirmations only means something when actions exist.
-                skip_allow: e.target.checked ? settings.skip_allow : false,
-              })}
-            />
-            Let Nova edit notes and run commands
-          </label>
-          {settings.allow_actions && (
-            <label className="setting-toggle">
-              <input
-                type="checkbox"
-                checked={settings.skip_allow}
-                onChange={(e) => setSettings({ ...settings, skip_allow: e.target.checked })}
-              />
-              Go ahead without asking first (blocked steps stay blocked)
-            </label>
-          )}
-          <label>Task planner provider</label>
-          <select
-            aria-label="Task planner provider"
-            className="task-input"
-            value={settings.provider}
-            onChange={(e) => pickProvider(e.target.value as Provider)}
-          >
-            <option value="openai">OpenAI-compatible</option>
-            <option value="ollama">Local (Ollama)</option>
-          </select>
-          <input
-            aria-label="Provider endpoint"
-            className="task-input"
-            placeholder="Endpoint"
-            value={settings.base_url}
-            onChange={(e) => setSettings({ ...settings, base_url: e.target.value })}
-          />
-          <input
-            aria-label="Provider model"
-            className="task-input"
-            placeholder="Model"
-            value={settings.model}
-            onChange={(e) => setSettings({ ...settings, model: e.target.value })}
-          />
-          {settings.provider === "openai" && (
-            <input
-              aria-label="Provider API key"
-              className="task-input"
-              type="password"
-              placeholder="API key"
-              value={settings.api_key}
-              onChange={(e) => setSettings({ ...settings, api_key: e.target.value })}
-            />
-          )}
-          <label>Local quick actions · Ollama</label>
-          <input className="task-input" aria-label="Local Ollama endpoint" value={settings.local_base_url}
-            onChange={(e) => setSettings({ ...settings, local_base_url: e.target.value })} />
-          <input className="task-input" aria-label="Local Ollama model" value={settings.local_model}
-            onChange={(e) => setSettings({ ...settings, local_model: e.target.value })} />
-          <input className="task-input" aria-label="Local vision model" placeholder="Local vision model"
-            value={settings.local_vision_model} onChange={(e) => setSettings({ ...settings, local_vision_model: e.target.value })} />
-          <div className="row">
-            <button className="secondary" disabled={testingProvider} onClick={() => void checkProvider(false)}>
-              <Icon icon={Activity} />Test Ollama
-            </button>
-          </div>
-          <label>Cloud reasoning and vision</label>
-          <input className="task-input" aria-label="Cloud endpoint" placeholder={settings.provider === "openai" ? settings.base_url : "https://api.openai.com/v1"}
-            value={settings.cloud_base_url} onChange={(e) => setSettings({ ...settings, cloud_base_url: e.target.value })} />
-          <input className="task-input" aria-label="Cloud model" placeholder={settings.provider === "openai" ? settings.model : "gpt-4o-mini"}
-            value={settings.cloud_model} onChange={(e) => setSettings({ ...settings, cloud_model: e.target.value })} />
-          <input className="task-input" aria-label="Cloud API key" type="password" placeholder="API key (optional if set by environment)"
-            value={settings.cloud_api_key} onChange={(e) => setSettings({ ...settings, cloud_api_key: e.target.value })} />
-          <button className="secondary" disabled={testingProvider} onClick={() => void checkProvider(true)}>
-            <Icon icon={Activity} />Test cloud
-          </button>
-          {providerTest && <div className="note" role="status">{providerTest}</div>}
-          <label>Read-aloud voice</label>
-          <div className="voice-section">
-            <select className="task-input" aria-label="Voice engine" value={settings.voice_engine}
-              onChange={(e) => setSettings({ ...settings, voice_engine: e.target.value as Settings["voice_engine"] })}>
-              <option value="system">System · Windows voice</option>
-              <option value="cloud">Cloud · OpenAI, Gemini or OpenRouter</option>
-              {settings.kokoro_model
-                ? <option value="local">Local · Kokoro 82M, offline</option>
-                : <option value="local" disabled>Local · Kokoro, not installed</option>}
-            </select>
-            {settings.voice_engine === "cloud" && <>
-              <select className="task-input" aria-label="Cloud voice provider" value={settings.voice_cloud}
-                onChange={(e) => setSettings({ ...settings, voice_cloud: e.target.value as Settings["voice_cloud"] })}>
-                <option value="openai">OpenAI</option>
-                <option value="gemini">Gemini</option>
-                <option value="openrouter">OpenRouter</option>
-              </select>
-              <input className="task-input" aria-label="Cloud voice model" placeholder="Model (blank uses the provider's)"
-                value={settings.voice_cloud_model}
-                onChange={(e) => setSettings({ ...settings, voice_cloud_model: e.target.value })} />
-              <input className="task-input" aria-label="Cloud voice name" placeholder="Voice (blank uses the provider's)"
-                value={settings.voice_name}
-                onChange={(e) => setSettings({ ...settings, voice_name: e.target.value })} />
-              <input className="task-input" aria-label="Voice API key" type="password"
-                placeholder="Voice key (blank uses the cloud or provider key)"
-                value={settings.voice_api_key}
-                onChange={(e) => setSettings({ ...settings, voice_api_key: e.target.value })} />
-            </>}
-            {settings.voice_engine === "local" && <select className="task-input" aria-label="Local voice"
-              value={settings.voice_local_name}
-              onChange={(e) => setSettings({ ...settings, voice_local_name: e.target.value })}>
-              <option value="af_heart">Heart · US female</option>
-              <option value="af_bella">Bella · US female</option>
-              <option value="am_adam">Adam · US male</option>
-            </select>}
-            <div className="row">
-              <button className="secondary" disabled={testingVoice} onClick={() => void testVoice()}>
-                {testingVoice ? "Testing…" : "Test voice"}
-              </button>
-              {/* Measured against the pinned files: int8 model_quantized.onnx is 92.4 MB and the
-                  three voice packs are 0.5 MB each. */}
-              <span className="note">{settings.kokoro_model
-                ? "Local voice · Kokoro 82M installed"
-                : "Local voice · Kokoro 82M, ≈ 94 MB"}</span>
-              <button className="secondary" disabled={kokoroDownload !== null} onClick={() => void downloadKokoro()}>
-                <Icon icon={Download} />
-                {kokoroDownload === null
-                  ? "Download"
-                  : kokoroDownload.total > 0
-                    ? `${Math.round((kokoroDownload.done / kokoroDownload.total) * 100)}% of ${kokoroDownload.step.endsWith(".bin") ? kokoroDownload.step.replace(".bin", "") : "the model"}`
-                    : "Downloading…"}
-              </button>
-            </div>
-            {voiceNotice && <div className="note" role="status">{voiceNotice}</div>}
-          </div>
-          <label>Local push-to-talk · Whisper</label>
-          <input className="task-input" aria-label="Whisper executable" placeholder="whisper-cli.exe path (optional)"
-            value={settings.whisper_cli} onChange={(e) => setSettings({ ...settings, whisper_cli: e.target.value })} />
-          <input className="task-input" aria-label="Whisper model file" placeholder="Whisper model file path"
-            value={settings.whisper_model} onChange={(e) => setSettings({ ...settings, whisper_model: e.target.value })} />
-          <div className="row">
-            <button className="secondary" disabled={download !== null} onClick={() => void downloadVoice()}>
-              <Icon icon={Download} />
-              {download === null
-                ? "Download voice (83 MB)"
-                : download.total > 0
-                  ? `${Math.round((download.done / download.total) * 100)}% of ${download.step === "model" ? "the model" : "whisper.cpp"}`
-                  : "Downloading…"}
-            </button>
-          </div>
-          <button className="primary" onClick={saveSettings}>
-            <Icon icon={Save} />Save settings
-          </button>
-        </div>
-      ) : tab === "companion" ? companion.content : finished || task.goal === "" ? (
+      {touring ? <Onboarding settings={settings} setSettings={setSettings} onFinish={saveSettings} />
+      : showSettings ? <SettingsPanel settings={settings} setSettings={setSettings} onSave={() => saveSettings()}
+          onRetour={() => { setShowSettings(false); setTouring(true); }} refreshMemory={companion.refreshMemory} />
+      : tab === "companion" ? companion.content : finished || task.goal === "" ? (
         <div className="goal-row">
           <input
             className="task-input"

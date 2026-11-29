@@ -71,8 +71,9 @@ pub struct Settings {
     pub cloud_base_url: String,
     pub cloud_model: String,
     pub cloud_api_key: String,
-    pub whisper_cli: String,
-    pub whisper_model: String,
+    /// Folder holding the Canary 180M Flash encoder, decoder and `vocab.txt`. Blank disables
+    /// push-to-talk; `download_canary` fills it.
+    pub canary_model: String,
     /// Opt-in: read each reply aloud with the Windows speech voice. Defaulted so an existing
     /// settings.json without the field still loads.
     #[serde(default)]
@@ -104,6 +105,45 @@ pub struct Settings {
     pub allow_actions: bool,
     /// Skip the per-step confirmation. Blocked steps stay blocked regardless of this.
     pub skip_allow: bool,
+    /// Keep the last few exchanges on disk and feed them back to the next request. On by default
+    /// because continuity is the point; the panel shows the count and has a Forget button.
+    pub remember_chats: bool,
+    /// A lighter agent for small local models: no screen tools, shorter guidance.
+    pub lite_mode: bool,
+    /// When a cloud request fails, answer with the local model instead of failing. Cloud to
+    /// local only: a local request is never sent to the cloud.
+    pub backup_local: bool,
+    /// The first conversation each day starts with what is due.
+    pub morning_briefing: bool,
+    /// Comma-separated apps, sites, or title words focus mode nudges about; blank = defaults.
+    pub focus_distractions: String,
+    /// Microphone device id for dictation; blank = the system default.
+    pub mic_device: String,
+    /// What Nova calls the user; also names a new Second Brain ("<Name> OS").
+    pub user_name: String,
+    /// The first-run tour finished (or was skipped).
+    pub onboarded: bool,
+    /// Custom chords; blank fields fall back to the defaults.
+    pub shortcuts: crate::shortcuts::Shortcuts,
+    /// After a spoken reply finishes, open the mic hands-free for a follow-up.
+    pub keep_listening: bool,
+    /// Listen for "Hey Nova" (transcribed locally with Canary). Off by default.
+    pub wake_word: bool,
+    /// Gemini Live calls: model, prebuilt voice and key (blank key uses the voice or cloud key).
+    pub live_model: String,
+    pub live_voice: String,
+    pub live_api_key: String,
+    /// Speaking style (`personality`) and avatar tint (`look`), by id.
+    pub personality: String,
+    pub look: String,
+    /// MCP servers Nova may use as tools.
+    pub connections: Vec<crate::mcp::Connection>,
+    /// A folder both computers share (OneDrive, Dropbox…) and the passphrase that encrypts it.
+    pub sync_folder: String,
+    pub sync_passphrase: String,
+    /// Where requests go: "ask" (local), "auto" (cloud when set up) or "reason" (cloud). Used by
+    /// the panel, the command pill, voice and the wake word alike.
+    pub route: String,
 }
 
 impl Default for Settings {
@@ -119,8 +159,7 @@ impl Default for Settings {
             cloud_base_url: String::new(),
             cloud_model: String::new(),
             cloud_api_key: String::new(),
-            whisper_cli: String::new(),
-            whisper_model: String::new(),
+            canary_model: String::new(),
             speak_replies: false,
             voice_engine: VoiceEngine::System,
             voice_cloud: VoiceCloud::Openai,
@@ -135,6 +174,26 @@ impl Default for Settings {
             second_brain: String::new(),
             allow_actions: false,
             skip_allow: false,
+            remember_chats: true,
+            lite_mode: false,
+            backup_local: true,
+            morning_briefing: true,
+            focus_distractions: String::new(),
+            mic_device: String::new(),
+            user_name: String::new(),
+            onboarded: false,
+            shortcuts: crate::shortcuts::Shortcuts::default(),
+            keep_listening: false,
+            wake_word: false,
+            live_model: "gemini-3.8-live".into(),
+            live_voice: "Kore".into(),
+            live_api_key: String::new(),
+            personality: "nova".into(),
+            look: "nova".into(),
+            connections: Vec::new(),
+            sync_folder: String::new(),
+            sync_passphrase: String::new(),
+            route: "auto".into(),
         }
     }
 }
@@ -265,11 +324,10 @@ impl Settings {
                 self.api_key = v;
             }
         }
-        if let Ok(v) = std::env::var("NOVA_WHISPER_CLI") {
-            self.whisper_cli = v;
-        }
-        if let Ok(v) = std::env::var("NOVA_WHISPER_MODEL") {
-            self.whisper_model = v;
+        if let Ok(v) = std::env::var("NOVA_CANARY_MODEL") {
+            if !v.trim().is_empty() {
+                self.canary_model = v;
+            }
         }
         if let Ok(v) = std::env::var("NOVA_CLOUD_BASE_URL") {
             self.cloud_base_url = v;
@@ -349,12 +407,42 @@ pub fn request_with(
     messages: serde_json::Value,
     tools: Option<serde_json::Value>,
 ) -> ChatRequest {
-    let mut request = build_request(settings, "", "");
-    request.body["messages"] = messages;
+    // The loop always reads a stream; sizing from the real serialized messages (not an empty
+    // placeholder prompt) is what keeps a long memory plus a screen question inside Ollama's
+    // context window.
+    let size = messages.to_string().len();
+    let local_context = match size {
+        0..=8192 => 4096,
+        8193..=32768 => 16384,
+        _ => 32768,
+    };
+    let (url, api_key) = match settings.provider {
+        Provider::Openai => (
+            format!("{}/chat/completions", settings.base()),
+            (!settings.api_key.trim().is_empty()).then(|| settings.api_key.clone()),
+        ),
+        Provider::Ollama => (format!("{}/api/chat", settings.base()), None),
+    };
+    let mut body = match settings.provider {
+        Provider::Openai => serde_json::json!({
+            "model": settings.model,
+            "messages": messages,
+            "temperature": 0.4,
+            "stream": true,
+        }),
+        Provider::Ollama => serde_json::json!({
+            "model": settings.model,
+            "messages": messages,
+            "stream": true,
+            "think": false,
+            "keep_alive": "2m",
+            "options": { "num_ctx": local_context, "num_predict": 512 },
+        }),
+    };
     if let Some(tools) = tools {
-        request.body["tools"] = tools;
+        body["tools"] = tools;
     }
-    request
+    ChatRequest { url, body, api_key }
 }
 
 /// Pull the assistant text out of either provider response envelope.
@@ -471,10 +559,28 @@ pub(crate) fn send(req: ChatRequest) -> Result<String, String> {
     response(req)?.text().map_err(|e| e.to_string())
 }
 
+/// Headers some providers require beyond the key. opencode.ai's gateway refuses a request with
+/// no `x-opencode-session` ("MissingSessionID"); one id per app run groups Nova's requests.
+fn provider_headers(url: &reqwest::Url) -> Vec<(&'static str, String)> {
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let host = url.host_str().unwrap_or_default();
+    if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+        let session = SESSION.get_or_init(|| {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+            format!("nova-{:x}-{:x}", std::process::id(), nanos)
+        });
+        return vec![("x-opencode-session", session.clone())];
+    }
+    Vec::new()
+}
+
 fn response(req: ChatRequest) -> Result<reqwest::blocking::Response, String> {
     let url = reqwest::Url::parse(&req.url).map_err(|e| format!("Invalid model endpoint: {e}"))?;
+    // The whole streamed reply has to fit: a reasoning model working through screenshots can
+    // take well over the old 45 seconds.
     let mut client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(45))
+        .timeout(std::time::Duration::from_secs(120))
+        .user_agent(concat!("NovaStars/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none());
     // Local context must not be forwarded through an environment-configured proxy.
     if is_loopback(&url) {
@@ -482,6 +588,9 @@ fn response(req: ChatRequest) -> Result<reqwest::blocking::Response, String> {
     }
     let client = client.build().map_err(|e| e.to_string())?;
     let mut builder = client.post(&req.url).json(&req.body);
+    for (name, value) in provider_headers(&url) {
+        builder = builder.header(name, value);
+    }
     if let Some(key) = req.api_key {
         builder = builder.bearer_auth(key);
     }
@@ -655,6 +764,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opencode_requests_carry_one_session_id_and_others_carry_none() {
+        let opencode = reqwest::Url::parse("https://opencode.ai/inference/go/openai/v1/chat/completions").unwrap();
+        let first = provider_headers(&opencode);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "x-opencode-session");
+        assert_eq!(provider_headers(&opencode), first, "one id for the whole run");
+        let openai = reqwest::Url::parse("https://api.openai.com/v1/chat/completions").unwrap();
+        assert!(provider_headers(&openai).is_empty());
+    }
+
+    #[test]
     fn streams_sse_and_ndjson_and_rejects_incomplete_answers() {
         use std::io::{BufRead, BufReader, Read, Write};
         let cases = [
@@ -826,6 +946,30 @@ mod tests {
         // The two fields added for custom buttons and grounding must not break an old file.
         assert!(parsed.custom_actions.is_empty());
         assert!(parsed.grounding);
+        // Continuity is on for a settings file written before the field existed.
+        assert!(parsed.remember_chats);
+    }
+
+    #[test]
+    fn the_agent_request_always_streams_and_sizes_local_context_from_messages() {
+        let settings = Settings::for_provider(Provider::Ollama);
+        let messages = serde_json::json!([
+            { "role": "system", "content": "system" },
+            { "role": "user", "content": "question" },
+        ]);
+        let request = request_with(&settings, messages, Some(serde_json::json!([])));
+        assert_eq!(request.body["stream"], true);
+        assert_eq!(request.body["options"]["num_ctx"], 4096);
+        assert!(request.body["tools"].is_array());
+
+        let long = serde_json::json!([{ "role": "user", "content": "x".repeat(10_000) }]);
+        let request = request_with(&settings, long, None);
+        assert_eq!(request.body["options"]["num_ctx"], 16384);
+
+        let cloud = Settings::default();
+        let request = request_with(&cloud, serde_json::json!([]), None);
+        assert_eq!(request.body["stream"], true);
+        assert_eq!(request.url, "https://api.openai.com/v1/chat/completions");
     }
 
     #[test]
