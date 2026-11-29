@@ -141,7 +141,7 @@ export function TasksPanel({ board, setBoard, busy, setBusy, onError, onHelp }: 
           {task.history.length > 0 && <button className="ghost" disabled={busy} onClick={() => void edit(task.id, { kind: "undo" })}><Icon icon={Undo2} />Undo</button>}
         </div>
       </> : <div className="task-finished">
-        <div className="step-text">All done. That was the whole thing.</div>
+        <div className="step-text task-finish">All done. That was the whole thing.</div>
         <div className="row">
           <button className="primary" onClick={() => setCreating(true)}><Icon icon={Plus} />Plan another</button>
           {task.history.length > 0 && <button className="ghost" onClick={() => void edit(task.id, { kind: "undo" })}><Icon icon={Undo2} />Undo</button>}
