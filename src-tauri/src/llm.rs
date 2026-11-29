@@ -144,6 +144,9 @@ pub struct Settings {
     /// Where requests go: "ask" (local), "auto" (cloud when set up) or "reason" (cloud). Used by
     /// the panel, the command pill, voice and the wake word alike.
     pub route: String,
+    /// How to say words the voice gets wrong, one per line: `Babitdor = bah bit door`, or IPA
+    /// between slashes: `Nova = /ˈnoʊvə/`. Applies to the local Kokoro voice.
+    pub pronunciations: String,
 }
 
 impl Default for Settings {
@@ -194,6 +197,7 @@ impl Default for Settings {
             sync_folder: String::new(),
             sync_passphrase: String::new(),
             route: "auto".into(),
+            pronunciations: String::new(),
         }
     }
 }
@@ -539,10 +543,16 @@ pub fn parse_steps(raw: &str) -> Result<Vec<String>, String> {
     steps_from(&v)
 }
 
-fn user_prompt_decompose(goal: &str) -> String {
-    format!(
-        "Goal: {goal}\n\nBreak it into {MIN_STEPS_HINT}-{MAX_STEPS} tiny steps, each 2-5 minutes. Start with the smallest possible first move."
-    )
+fn user_prompt_decompose(goal: &str, tiny: bool) -> String {
+    if tiny {
+        format!(
+            "Goal: {goal}\n\nBreak it into {MIN_STEPS_HINT}-{MAX_STEPS} tiny steps, each 2-5 minutes. Start with the smallest possible first move."
+        )
+    } else {
+        format!(
+            "Goal: {goal}\n\nBreak it into {MIN_STEPS_HINT}-{MAX_STEPS} concrete steps, each 10-30 minutes, in the order to do them. Each step starts with a verb and says what done looks like."
+        )
+    }
 }
 
 fn user_prompt_split(step: &str) -> String {
@@ -751,8 +761,8 @@ fn chat_steps(settings: &Settings, user: &str) -> Result<Vec<String>, String> {
     parse_steps(&extract_content(&raw)?)
 }
 
-pub fn decompose(settings: &Settings, goal: &str) -> Result<Vec<String>, String> {
-    chat_steps(settings, &user_prompt_decompose(goal))
+pub fn decompose(settings: &Settings, goal: &str, tiny: bool) -> Result<Vec<String>, String> {
+    chat_steps(settings, &user_prompt_decompose(goal, tiny))
 }
 
 pub fn split_step(settings: &Settings, step: &str) -> Result<Vec<String>, String> {
@@ -1027,7 +1037,7 @@ mod tests {
             api_key: String::new(),
             ..Settings::default()
         };
-        let steps = decompose(&settings, "clean the kitchen").expect("stub reply");
+        let steps = decompose(&settings, "clean the kitchen", true).expect("stub reply");
         assert_eq!(steps.len(), 3);
         assert_eq!(steps[0], "clear one square of counter");
     }

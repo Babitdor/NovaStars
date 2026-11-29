@@ -1,6 +1,6 @@
 //! Optional word → IPA overrides loaded from `KOKORO_G2P_LEXICON` (UTF-8 file).
 
-use std::{collections::HashMap, fs, sync::LazyLock};
+use std::{collections::HashMap, fs, sync::{LazyLock, RwLock}};
 
 use log::warn;
 
@@ -48,6 +48,18 @@ fn load_lexicon_from_env() -> HashMap<String, String> {
 
 static LEXICON: LazyLock<HashMap<String, String>> = LazyLock::new(load_lexicon_from_env);
 
+/// NovaStars patch: the user's own pronunciations (word → IPA), replaceable at any time so an
+/// edit in Settings takes effect on the next sentence. Checked before every other source.
+static USER: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Replaces the user's pronunciation overrides. Keys are matched case-insensitively.
+pub fn set_user_lexicon(map: HashMap<String, String>) {
+    let lowered = map.into_iter().map(|(word, ipa)| (word.to_lowercase(), ipa)).collect();
+    if let Ok(mut user) = USER.write() {
+        *user = lowered;
+    }
+}
+
 static EMBEDDED_OOV: LazyLock<HashMap<String, String>> =
     LazyLock::new(|| parse_g2p_lexicon_lines(include_str!("embedded_g2p_oov.tab")));
 
@@ -59,6 +71,9 @@ pub(crate) fn lexicon_lookup(token: &str) -> Option<String> {
         if let Some(map) = override_map {
             return map.get(&lower).cloned();
         }
+    }
+    if let Some(ipa) = USER.read().ok().and_then(|user| user.get(&token.to_lowercase()).cloned()) {
+        return Some(ipa);
     }
     LEXICON
         .get(&lower)

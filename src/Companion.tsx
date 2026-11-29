@@ -864,7 +864,13 @@ export function useCompanion(onOpen: (compact?: boolean) => void, customActions:
     setSelection(null);
     void ask(action, "", text, null, false);
   };
-  return { content, palette, bubble, bubbleView, busy, working, recording, sharing, error, ready: reply !== null,
+  // Another tab (Tasks' "Help me") asks through the same path as typing it here.
+  const send = (text: string) => {
+    setPrompt(text);
+    setBubble(null);
+    void ask(routeNow.current, text, "", null, true);
+  };
+  return { content, palette, bubble, bubbleView, busy, working, recording, sharing, error, ready: reply !== null, send,
     live, wakeOn, lastReply: reply?.text ?? "",
     replyId, notice, attach, watch, selection, selectionActions, runSelection, toolLine,
     dismissSelection: () => setSelection(null), cycleClipboard, refreshMemory };

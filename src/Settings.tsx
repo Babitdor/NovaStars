@@ -55,6 +55,7 @@ export type Settings = {
   sync_folder: string;
   sync_passphrase: string;
   route: "ask" | "auto" | "reason";
+  pronunciations: string;
 };
 
 export type Shortcuts = { summon: string; ask: string; snip: string; voice: string; generate: string; live: string };
@@ -95,13 +96,7 @@ export const DEFAULT_SETTINGS: Settings = {
   focus_distractions: "", mic_device: "", user_name: "", onboarded: true,
   shortcuts: { summon: "Ctrl+Alt+N", ask: "Ctrl+Alt+A", snip: "Ctrl+Alt+S", voice: "Ctrl+Alt+V", generate: "Ctrl+Alt+G", live: "Ctrl+Alt+L" },
   keep_listening: false, wake_word: false, live_model: "gemini-3.8-live", live_voice: "Kore", live_api_key: "",
-  personality: "nova", look: "nova", connections: [], sync_folder: "", sync_passphrase: "", route: "auto",
-};
-
-// Only the planner's own four fields follow the provider; everything else is the user's.
-const PROVIDER_FIELDS: Record<Provider, Pick<Settings, "provider" | "base_url" | "model" | "api_key">> = {
-  openai: { provider: "openai", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini", api_key: "" },
-  ollama: { provider: "ollama", base_url: "http://localhost:11434", model: "llama3.1", api_key: "" },
+  personality: "nova", look: "nova", connections: [], sync_folder: "", sync_passphrase: "", route: "auto", pronunciations: "",
 };
 
 type Progress = { step: string; done: number; total: number } | null;
@@ -214,15 +209,6 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
     }
   }, [page]);
 
-  const pickProvider = (provider: Provider) => setSettings((current) => ({
-    ...current,
-    ...PROVIDER_FIELDS[provider],
-    // Leaving OpenAI keeps its endpoint as the cloud route, so switching never loses a key.
-    cloud_base_url: current.cloud_base_url || (current.provider === "openai" ? current.base_url : ""),
-    cloud_model: current.cloud_model || (current.provider === "openai" ? current.model : ""),
-    cloud_api_key: current.cloud_api_key || (current.provider === "openai" && !current.cloud_base_url ? current.api_key : ""),
-  }));
-
   const checkProvider = async (cloud: boolean) => {
     setTestingProvider(true);
     setProviderTest(cloud ? "Testing cloud…" : "Testing Ollama…");
@@ -264,7 +250,9 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
     setVoiceNotice("");
     try {
       await invoke("save_settings", { settings });
-      playAudio(await invoke<Speech | null>("speak_text", { text: "This is how Nova will read your replies." }));
+      // The user's name at the end: the word a voice most often gets wrong is the one that matters.
+      const name = settings.user_name.trim();
+      playAudio(await invoke<Speech | null>("speak_text", { text: `This is how Nova will read your replies${name ? `, ${name}` : ""}.` }));
     } catch (error) {
       setVoiceNotice(String(error));
     } finally {
@@ -482,15 +470,7 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
       <button className="secondary" disabled={testingProvider} onClick={() => void checkProvider(true)}><Icon icon={Activity} />Test cloud</button>
       <Toggle checked={settings.backup_local} onChange={(v) => set("backup_local", v)}>If the cloud fails, answer with the local model</Toggle>
       {providerTest && <div className="note" role="status">{providerTest}</div>}
-      <label>Task planner</label>
-      <select aria-label="Task planner provider" className="task-input" value={settings.provider} onChange={(e) => pickProvider(e.target.value as Provider)}>
-        <option value="openai">OpenAI-compatible</option>
-        <option value="ollama">Local (Ollama)</option>
-      </select>
-      <input aria-label="Provider endpoint" className="task-input" placeholder="Endpoint" value={settings.base_url} onChange={(e) => set("base_url", e.target.value)} />
-      <input aria-label="Provider model" className="task-input" placeholder="Model" value={settings.model} onChange={(e) => set("model", e.target.value)} />
-      {settings.provider === "openai" && <input aria-label="Provider API key" className="task-input" type="password" placeholder="API key"
-        value={settings.api_key} onChange={(e) => set("api_key", e.target.value)} />}
+      <div className="note">Tasks are planned with the same model as your questions: the Local / Auto / Cloud choice in the panel.</div>
     </>,
 
     "Speaking": <>
@@ -535,6 +515,12 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
         </div>
         {voiceNotice && <div className="note" role="status">{voiceNotice}</div>}
       </div>
+      <label>Pronunciations · local voice</label>
+      <div className="note">One per line: the word, then how it sounds in plain words. Example: <code>Babitdor = bah bit door</code>.
+        Unknown names are already read as words, not spelled; use this when the guess is off. Press Test voice to hear it.</div>
+      <textarea className="task-input" rows={4} aria-label="Pronunciations" spellCheck={false}
+        placeholder={"Babitdor = bah bit door\nKhonglah = kong la"}
+        value={settings.pronunciations} onChange={(e) => set("pronunciations", e.target.value)} />
       <label>Live calls · Gemini</label>
       <div className="note">A two-way voice call: interrupt any time, Esc hangs up. Nova's tools still work through it. Audio goes to Google with your key.</div>
       <input className="task-input" aria-label="Gemini key for Live" type="password" placeholder="Gemini API key (blank uses the Gemini voice key)"

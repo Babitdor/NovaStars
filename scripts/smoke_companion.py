@@ -19,6 +19,9 @@ const callbacks = new Map(), events = new Map();
 let nextId = 0;
 let memoryCount = 2;
 window.calls = [];
+// The task board is stateful here so the Tasks tab can be driven end to end, not just opened.
+window.board = {tasks: [], active: null};
+const boardNow = () => JSON.parse(JSON.stringify(window.board));
 // Playback is what the voice tests watch: audio crosses IPC as base64, so every play is recorded
 // with the blob URL the renderer built for those bytes.
 window.played = [];
@@ -27,6 +30,16 @@ HTMLMediaElement.prototype.play = function () {
   // Let the sentence sequencer advance exactly as a real ended event would.
   queueMicrotask(() => this.dispatchEvent(new Event("ended")));
   return Promise.resolve();
+};
+// Streamed speech is scheduled through Web Audio: the mock clips decode to a short buffer and
+// every scheduled start is recorded, with its start time, so the order and spacing are testable.
+window.scheduled = [];
+AudioContext.prototype.decodeAudioData = function () {
+  return Promise.resolve(this.createBuffer(1, 2400, 24000));
+};
+AudioBufferSourceNode.prototype.start = function (when) {
+  window.played.push("stream");
+  window.scheduled.push({ when, duration: this.buffer?.duration ?? 0 });
 };
 window.fireNova = (event, payload) => {
   for (const id of events.get(event) || []) callbacks.get(id)?.({event, id, payload});
@@ -44,7 +57,7 @@ window.__TAURI_INTERNALS__ = {
       events.set(args.event, (events.get(args.event) || []).filter(id => id !== args.eventId));
       return;
     }
-    if (cmd === 'get_view') return {mode: 'follow', paused: false, task: {goal: '', steps: [], cursor: 0, note: null}};
+    if (cmd === 'get_view') return {mode: 'follow', paused: false, task: {goal: '', steps: [], cursor: 0, note: null}, board: boardNow()};
     if (cmd === 'load_settings' || cmd === 'provider_defaults') return {
       provider: 'openai', base_url: 'https://api.openai.com/v1', model: 'cloud-model', api_key: '',
       local_base_url: 'http://localhost:11434', local_model: 'llama3.2:3b',
@@ -139,6 +152,26 @@ window.__TAURI_INTERNALS__ = {
     if (cmd === 'share_window') return 'Calculator';
     if (cmd === 'propose_mouse') return {id: 5, action: 'click', x: 5000, y: 2500, label: 'Open Calculator',
       image: {mime: 'image/png', data: 'AA=='}, model: 'Windows UI Automation', local: !args.cloud, target_source: 'named control'};
+    // Tasks: enough of the state machine to drive the tab, not a second implementation of it.
+    if (cmd === 'plan_task' || cmd === 'add_task') {
+      const steps = (args.steps && args.steps.length ? args.steps : ['Open the document', 'Write the first heading'])
+        .map((text, index) => ({id: index + 1, text, done: false}));
+      window.board = {tasks: [{id: 1, goal: args.goal, steps, cursor: 0, note: 'One step at a time. Start here.', history: []}], active: 1};
+      return boardNow();
+    }
+    if (cmd === 'edit_task') {
+      const task = window.board.tasks.find(t => t.id === args.id);
+      const settle = () => { task.cursor = task.steps.findIndex(s => !s.done); if (task.cursor < 0) task.cursor = task.steps.length; };
+      if (args.edit.kind === 'done') { const step = task.steps[task.cursor]; step.done = true; task.history.push(step.id); task.note = 'Done. That counts.'; settle(); }
+      if (args.edit.kind === 'undo') { const step = task.steps.find(s => s.id === task.history.pop()); if (step) step.done = false; task.note = 'Back on the list.'; settle(); }
+      return boardNow();
+    }
+    if (cmd === 'split_task_step') {
+      const task = window.board.tasks.find(t => t.id === args.id);
+      task.steps.splice(task.cursor, 1, {id: 90, text: 'Open the file', done: false}, {id: 91, text: 'Read the title', done: false});
+      task.note = 'Smaller now. Just the next bit.';
+      return boardNow();
+    }
     if (cmd === 'test_provider') return {model: args.cloud ? 'cloud-model' : 'local-model', text: 'Nova ready'};
   }
 };
@@ -336,6 +369,27 @@ def main():
             page.get_by_role("button", name="Save settings", exact=True).click()
             page.get_by_role("button", name="Tasks", exact=True).click()
             expect(page.get_by_label("Task goal")).to_be_visible()
+            page.get_by_label("Task goal").fill("Write the report")
+            page.get_by_role("button", name="Plan", exact=True).click()
+            # One revealed step, a chip with its count, and progress that follows the board Rust sends.
+            expect(page.locator(".task-card .step-text")).to_have_text("Open the document")
+            expect(page.locator(".chip-count").first).to_have_text("0/2")
+            page.get_by_role("button", name="Done", exact=True).click()
+            expect(page.locator(".task-card .step-text")).to_have_text("Write the first heading")
+            expect(page.locator(".chip-count").first).to_have_text("1/2")
+            assert page.locator(".task-progress span").evaluate("el => el.style.width") == "50%"
+            page.get_by_role("button", name="Undo", exact=True).click()
+            expect(page.locator(".task-card .step-text")).to_have_text("Open the document")
+            expect(page.locator(".chip-count").first).to_have_text("0/2")
+            page.get_by_role("button", name="Smaller", exact=True).click()
+            expect(page.locator(".task-card .step-text")).to_have_text("Open the file")
+            page.get_by_role("button", name="Show all steps").click()
+            expect(page.locator(".step-list li")).to_have_count(3)
+            expect(page.locator(".step-list li.now")).to_have_count(1)
+            # Nothing in the tab may push the panel wider than the window Rust gave it.
+            assert page.locator(".card").evaluate("el => el.scrollWidth <= el.clientWidth")
+            (ROOT / ".tmp").mkdir(exist_ok=True)
+            page.screenshot(path=str(ROOT / ".tmp" / "tasks.png"), omit_background=True)
             page.get_by_role("button", name="Companion", exact=True).click()
             question.press("Escape")
             expect(page.get_by_role("button", name="Open NovaStars")).to_be_visible()
@@ -522,6 +576,10 @@ def main():
             question.fill("stream speech")
             question.press("Enter")
             page.wait_for_function(f"played.length >= {stream_played + 2}")
+            # Back to back with one short breath between, never overlapping.
+            first, second = page.evaluate("scheduled.slice(-2)")
+            gap = second["when"] - (first["when"] + first["duration"])
+            assert 0.1 <= gap <= 0.2, f"clips should flow with a breath between them, gap {gap}"
             assert page.evaluate("calls.filter(c => c.cmd === 'speak_reply').length") == fallback_calls
             # The agent loop mirrors: a dim tool line while it works the notes, and a permission
             # ask that only the user's click (or the loop's own resolution) clears. The deny is

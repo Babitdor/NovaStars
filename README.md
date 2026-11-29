@@ -42,7 +42,7 @@ _UI captures use mocked model responses. Native desktop features require an inte
 - Recent-conversation memory that survives restarts, with one-click **Forget**.
 - Screen snips, window and display sharing, OCR, and approval-gated mouse control.
 - Selected-text actions, caret suggestions, clipboard history, and local Canary dictation.
-- Task decomposition, process and download watches, and a compact command palette.
+- A task board that shows one step at a time, with planning, splitting, focus timers and nudges.
 
 Click the character for the full panel, press **Ctrl+Alt+N** to summon the one-line command pill at the pointer, or press **Esc** to collapse it. The global chords share one pattern: **Ctrl+Alt** plus the action's first letter — **N**ova, **A**sk about the pointer, **S**nip, **V**oice, **G**enerate at the caret.
 
@@ -113,6 +113,7 @@ With a notes folder configured, Nova also gets `recall_memory`, `remember`, and 
 | Suggest text at the caret | Press **Ctrl+Alt+G** in a supported editable field. Nova streams a continuation, or a rewrite if text is selected. Press **Tab** once the suggestion is ready, or **Esc** to dismiss. The field, caret, and text must still match before Nova inserts it. |
 | Browse copied text | **Alt+scroll** over Nova to cycle through the last eight distinct text items copied while Nova was running. Format JSON or extract regex matches, then copy the result for pasting. Clipboard history lives in memory. |
 | Watch a process or download | Under **Clipboard & watches**, enter a running process ID or the full path of an active `.crdownload` or `.part` file. Nova badges completion or failure and moves toward the pointer when collapsed. |
+| Work through a task | Open **Tasks**. Describe what you are putting off and **Plan it with Nova**, or choose **I'll write the steps** and type them one per line. Nova shows one step at a time with **Done**, **Smaller** (splits that step into 2-3 tinier ones), and **Not now** (parks it at the end of the list); **Help me** hands the step to the companion, **Focus 25 min** starts a focus timer, and **Remind me in 1 h** schedules a nudge. **Show all steps** opens the whole list to tick, rename, add or delete, and **Undo** takes back the last **Done**. Each open task keeps a chip with its count, and finished ones move under **Finished**. Tasks are planned with the same Local / Auto / Cloud model tier as your questions. |
 | Choose a model tier | **Local** keeps the request on Ollama. **Cloud** sends the prompt and context to the configured provider. **Auto** can send complex text requests to the cloud. Image requests stay local in Auto mode. |
 
 Desktop selection and caret suggestions depend on accessibility support in the foreground app. Protected fields are excluded. Download watching expects the browser to rename the partial file to its final name, and process watching reports exit status. Actual response speed depends on the model, hardware, and whether the model is already loaded.
@@ -124,7 +125,7 @@ Mouse control uses the screenshot-to-action pattern described in the [OpenAI com
 - **PaddleOCR mobile.** In a separate Python environment supported by [PaddlePaddle](https://www.paddlepaddle.org.cn/en/install/quick), install CPU PaddlePaddle and PaddleOCR 3.x. Run `python scripts/paddle_mobile.py` and set `NOVA_PADDLE_OCR_URL=http://127.0.0.1:8765` before running the OCR benchmark. It is a local comparison baseline for the Windows engine, not part of the live snip path. Set `NOVA_PADDLE_OCR_FIRST=1` to run it first in the benchmark. The service loads the mobile weights on first setup and accepts PNG captures over loopback.
 - **OmniParser.** Follow the [Microsoft OmniParser setup](https://github.com/microsoft/OmniParser) for the MIT V3 detector and compatible caption weights. Run its `omniparserserver.py` on `127.0.0.1:8000` and set `NOVA_OMNIPARSER_URL=http://127.0.0.1:8000` before starting Nova. Unresolved mouse requests can use the detected boxes to constrain vision targets. A service outage leaves the regular screenshot path available. Keep the detector and caption weights local and check their licenses before distributing them.
 
-The character floats when idle, orbits while thinking, pulses while recording, and shows a ring while working. All six companion states are used: **idle** at rest, **thinking** while waiting for an answer, **working** while tools or tasks run, **listening** while recording or ready for input, **happy** after an answer or save, and **concerned** when something fails. It follows with a spring, docks during rapid movement, and lets clicks pass through when the foreground app is fullscreen. **Pin** anchors the collapsed character at the edge, and an open panel stays put. The original goal breakdown is available under **Tasks**.
+The character floats when idle, orbits while thinking, pulses while recording, and shows a ring while working. All six companion states are used: **idle** at rest, **thinking** while waiting for an answer, **working** while tools or tasks run, **listening** while recording or ready for input, **happy** after an answer or save, and **concerned** when something fails. It follows with a spring, docks during rapid movement, and lets clicks pass through when the foreground app is fullscreen. **Pin** anchors the collapsed character at the edge, and an open panel stays put. The **Tasks** tab keeps the goal breakdown: a chip per open task, one step on screen, and the rest behind **Show all steps**.
 
 The [sprite sheet](public/nova-emotions.png) and [generation prompt](assets/nova-emotions.prompt.txt) are included in the project. Every companion portrait uses the same **512×512** canvas: the six state images in `docs/companion/`, the coin avatar, and the README icon. The sprite sheet is 1536×1024, exactly six 512×512 cells.
 
@@ -137,7 +138,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --offline --all-targets -- -D 
 python scripts/smoke_companion.py
 ```
 
-The browser smoke test uses Microsoft Edge and Python Playwright with mocked Tauri IPC. Rust HTTP tests use loopback model servers. Native focus, OCR, microphone, and insertion require an interactive Windows session with compatible apps and models.
+The browser smoke test uses Microsoft Edge and Python Playwright with mocked Tauri IPC. `python scripts/screenshots.py` rebuilds the two README captures from the same mocked frontend, over the shared `docs/screenshots/backdrop.png` backdrop; it needs Pillow. Rust HTTP tests use loopback model servers. Native focus, OCR, microphone, and insertion require an interactive Windows session with compatible apps and models.
 
 The [desktop acceptance checklist](scripts/windows_acceptance.md) covers actual window capture, target validation, web search, memory recall, and OCR comparisons. Live web checks are opt-in:
 

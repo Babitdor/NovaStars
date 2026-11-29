@@ -2,100 +2,115 @@
 export type Speech = { mime: string; base64: string };
 export type StreamChunk = { id: number; seq: number; mime: string; base64: string };
 
-// One element is the whole playback path. A one-shot replaces a stream; a stream queues sentence
-// chunks so a slow synth never talks over the sentence before it.
+// Two paths. A one-shot (a bubble's "speak", a voice test) plays through one <audio> element.
+// A streamed reply goes through Web Audio: each clip is decoded and scheduled to start right as
+// the one before ends, plus a short breath, so sentences flow instead of stopping and starting.
+// Clips always play in sequence order, even when a later one finishes decoding first.
+
+/** The pause between streamed clips — about the breath a speaker takes between sentences. */
+const BREATH_S = 0.14;
+
 let player: HTMLAudioElement | null = null;
 let currentUrl: string | null = null;
+
+let context: AudioContext | null = null;
 let streamId: number | null = null;
 let nextSeq = 0;
-let playing = false;
-let playbackToken = 0;
+let generation = 0;
+let decoding = 0;
+let streamEnd = 0;
+let order: Promise<void> = Promise.resolve();
 const pending = new Map<number, Speech>();
+const sources = new Set<AudioBufferSourceNode>();
 
-function ensurePlayer() {
-  if (player) return player;
-  player = new Audio();
-  player.onended = () => {
-    if (streamId === null || !playing) return;
-    playing = false;
-    playbackToken += 1;
-    drain();
-  };
-  player.onerror = () => {
-    if (streamId === null || !playing) return;
-    playing = false;
-    playbackToken += 1;
-    drain();
-  };
-  return player;
+function bytesOf(speech: Speech) {
+  return Uint8Array.from(atob(speech.base64), (character) => character.charCodeAt(0));
 }
 
-function releaseCurrent() {
+function releaseOneShot() {
   if (currentUrl) URL.revokeObjectURL(currentUrl);
   currentUrl = null;
-  if (player) player.removeAttribute("src");
+  if (player) {
+    player.pause();
+    player.removeAttribute("src");
+  }
 }
 
-function startAudio(speech: Speech, token: number): Promise<void> {
-  const bytes = Uint8Array.from(atob(speech.base64), (character) => character.charCodeAt(0));
-  const url = URL.createObjectURL(new Blob([bytes], { type: speech.mime }));
-  const audio = ensurePlayer();
-  releaseCurrent();
-  currentUrl = url;
-  audio.src = url;
-  return audio.play().catch((error) => {
-    // A stopped or replaced stream must not advance the newer queue when its old play rejects.
-    if (token === playbackToken && streamId !== null) throw error;
-  });
+function audioContext() {
+  context ??= new AudioContext();
+  void context.resume();
+  return context;
 }
 
+/** Decodes the next clips in order and schedules each right after the last one. */
 function drain() {
-  if (playing || streamId === null) return;
-  const speech = pending.get(nextSeq);
-  if (!speech) return;
-  pending.delete(nextSeq);
-  nextSeq += 1;
-  playing = true;
-  const token = ++playbackToken;
-  void startAudio(speech, token).catch(() => {
-    if (token !== playbackToken || streamId === null) return;
-    playing = false;
-    drain();
-  });
+  while (streamId !== null && pending.has(nextSeq)) {
+    const speech = pending.get(nextSeq)!;
+    pending.delete(nextSeq);
+    nextSeq += 1;
+    const mine = generation;
+    decoding += 1;
+    const ctx = audioContext();
+    const decoded = ctx.decodeAudioData(bytesOf(speech).buffer as ArrayBuffer);
+    order = order.then(async () => {
+      try {
+        const buffer = await decoded;
+        if (mine !== generation) return;
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(ctx.destination);
+        // Start now if nothing is playing; otherwise one breath after the clip before.
+        const start = streamEnd > ctx.currentTime ? streamEnd + BREATH_S : ctx.currentTime + 0.03;
+        source.start(start);
+        streamEnd = start + buffer.duration;
+        sources.add(source);
+        source.onended = () => sources.delete(source);
+      } catch {
+        // An undecodable clip costs that sentence, never the rest of the reply.
+      } finally {
+        decoding -= 1;
+      }
+    });
+  }
 }
 
 /** Play a one-shot reply or bubble utterance, cutting off any streamed speech. */
 export function playAudio(speech: Speech | null) {
   stopStream();
   if (!speech) return;
-  const token = ++playbackToken;
-  void startAudio(speech, token).catch(() => {});
+  player ??= new Audio();
+  currentUrl = URL.createObjectURL(new Blob([bytesOf(speech)], { type: speech.mime }));
+  player.src = currentUrl;
+  void player.play().catch(() => {});
 }
 
-/** Queue one sentence from a streaming reply. Chunks from older replies are ignored. */
+/** Queue one clip from a streaming reply. Clips from older replies are ignored. */
 export function playStreamChunk(chunk: StreamChunk) {
   if (chunk.id !== streamId) {
     stopStream();
     streamId = chunk.id;
-    nextSeq = 0;
   }
   if (chunk.seq < nextSeq || pending.has(chunk.seq)) return;
   pending.set(chunk.seq, { mime: chunk.mime, base64: chunk.base64 });
   drain();
 }
 
-/** Stop both the sentence queue and whatever is currently playing. */
+/** Stop both the streamed clips and whatever one-shot is playing. */
 export function stopStream() {
   streamId = null;
   nextSeq = 0;
-  playing = false;
-  playbackToken += 1;
+  generation += 1;
   pending.clear();
-  player?.pause();
-  releaseCurrent();
+  sources.forEach((source) => {
+    try { source.stop(); } catch { /* already ended */ }
+  });
+  sources.clear();
+  streamEnd = 0;
+  releaseOneShot();
 }
 
 /** Something is still playing or queued here (a streamed reply or a one-shot). */
 export function isPlaying() {
-  return playing || pending.size > 0 || Boolean(player && player.src && !player.paused && !player.ended);
+  return sources.size > 0 || pending.size > 0 || decoding > 0
+    || Boolean(player && player.src && !player.paused && !player.ended);
 }

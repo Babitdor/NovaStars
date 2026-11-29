@@ -169,6 +169,18 @@ pub fn route(settings: &Settings, action: Action) -> Result<Settings, String> {
     })
 }
 
+/// The model the saved Local / Auto / Cloud choice points at, for requests outside the chat
+/// (task planning). Auto means the cloud when one is set up.
+pub fn route_saved(settings: &Settings) -> Result<Settings, String> {
+    let action = match settings.route.as_str() {
+        "reason" => Action::Reason,
+        "ask" => Action::Ask,
+        _ if cloud_ready(settings) => Action::Reason,
+        _ => Action::Ask,
+    };
+    route(settings, action)
+}
+
 /// A cloud model is configured well enough to route to: an endpoint, a model and a key.
 pub(crate) fn cloud_ready(settings: &Settings) -> bool {
     let cloud = settings.cloud();
@@ -237,6 +249,7 @@ const MAIN_AGENT_GUIDANCE: &str = "\n\nYou are the user's companion agent. You h
 - To do things in apps, use computer: screenshot first, then a few steps naming targets by their visible text, then check the screenshot it returns. Keep going until the task is done; stop and say so if something blocks you. Never loop on a step that changes nothing.
 - To show or teach something on screen, draw on it: point, ring, highlight or spotlight what matters, arrows between things, a callout or sticky note with the explanation, a steps panel for a procedure, or a flow diagram. Place marks with find (visible text) when you can.
 - To explain visually, open a card with show_card: a checklist the user can tick, a mind map, a chart, a quiz, a table, a note, or a simple 3D model. To hand off long background work, use send_agent.
+- Tasks: for \"add a task\", \"what's next?\" or \"I'm done with this step\" use add_task, list_tasks and task_step. Keep steps small and kind; never nag about unfinished ones.
 - For \"remind me\", timers, or recurring work use set_reminder (job true for work you should do at that time); \"snooze\" uses snooze_reminder. For \"focus for 30 minutes\" use start_focus.";
 
 /// Each personality is a way of talking, nothing more: the rules above still hold.

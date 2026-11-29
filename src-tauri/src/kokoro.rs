@@ -8,6 +8,7 @@
 use crate::llm::Settings;
 use crate::tts;
 use kokoro_en::KokoroTts;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// The warm engine, built on the first local request. `KokoroTts` is `Send + Sync`; the mutex
@@ -48,13 +49,14 @@ pub fn synth(text: &str, settings: &Settings) -> Result<tts::Audio, String> {
     if std::env::var_os("NOVA_KOKORO_PROVIDER").is_none() {
         std::env::set_var("KOKORO_ORT_PROVIDER", "cpu");
     }
+    apply_pronunciations(&settings.pronunciations);
     let engine = engine(model, voices)?;
     // The caller is already on a blocking thread; blocking here keeps the async runtime's
     // workers free for everything else the app does.
     let built = engine.as_ref().expect("the engine is built before synthesis");
     let (samples, _took) = tauri::async_runtime::block_on(built.synth(text, name))
         .map_err(|error| format!("the local voice could not speak: {error}"))?;
-    tts::audio(&wav(&samples), "audio/wav", MAX_LOCAL_AUDIO)
+    tts::audio(&wav(trim_silence(&samples)), "audio/wav", MAX_LOCAL_AUDIO)
 }
 
 /// The cached session, or a freshly built one that stays cached. A build failure is reported but
@@ -70,6 +72,53 @@ fn engine(
         *cached = Some(built);
     }
     Ok(cached)
+}
+
+/// Parses the user's list (`word = respelling` or `word = /ipa/`) into word → IPA. A respelling
+/// is read by Kokoro itself, so "bah bit door" sounds exactly like those three words.
+pub(crate) fn parse_pronunciations(list: &str, phonemize: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in list.lines().take(200) {
+        let Some((word, say)) = line.split_once('=').or_else(|| line.split_once(':')) else { continue };
+        let (word, say) = (word.trim(), say.trim());
+        if word.is_empty() || word.contains(char::is_whitespace) || say.is_empty() || say.len() > 200 {
+            continue;
+        }
+        let ipa = match say.strip_prefix('/').and_then(|rest| rest.strip_suffix('/')) {
+            Some(ipa) => Some(ipa.trim().to_string()),
+            None => phonemize(say),
+        };
+        if let Some(ipa) = ipa.map(|ipa| ipa.trim_end_matches(['.', ',', '!', '?', ' ']).to_string()).filter(|ipa| !ipa.is_empty()) {
+            map.insert(word.to_string(), ipa);
+        }
+    }
+    map
+}
+
+/// Hands the list to Kokoro when it changed since the last sentence.
+fn apply_pronunciations(list: &str) {
+    static APPLIED: Mutex<Option<String>> = Mutex::new(None);
+    let Ok(mut applied) = APPLIED.lock() else { return };
+    if applied.as_deref() == Some(list) {
+        return;
+    }
+    kokoro_en::set_user_lexicon(HashMap::new());
+    let map = parse_pronunciations(list, |say| kokoro_en::g2p(say, false).ok());
+    kokoro_en::set_user_lexicon(map);
+    *applied = Some(list.to_string());
+}
+
+/// Kokoro pads each clip with silence; trimmed to a short, even edge so streamed sentences join
+/// like speech instead of stopping and starting. The renderer adds the pause between them.
+fn trim_silence(samples: &[f32]) -> &[f32] {
+    const THRESHOLD: f32 = 0.006;
+    const KEEP: usize = 24_000 * 40 / 1000; // 40 ms of edge
+    let first = samples.iter().position(|s| s.abs() > THRESHOLD);
+    let last = samples.iter().rposition(|s| s.abs() > THRESHOLD);
+    match (first, last) {
+        (Some(first), Some(last)) => &samples[first.saturating_sub(KEEP)..(last + KEEP + 1).min(samples.len())],
+        _ => samples,
+    }
 }
 
 /// 24 kHz mono 16-bit little-endian PCM is the WAV layout `wav_from_pcm` describes, and what
@@ -91,7 +140,49 @@ fn wav(samples: &[f32]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{pcm, wav};
+    use super::{parse_pronunciations, pcm, trim_silence, wav};
+
+    #[test]
+    fn the_pronunciation_list_reads_respellings_and_raw_ipa() {
+        let list = "Babitdor = bah bit door
+Nova: /ˈnoʊvə/
+# a comment line has no equals sign
+two words = no
+empty =";
+        let map = parse_pronunciations(list, |say| Some(format!("<{say}>.")));
+        assert_eq!(map.get("Babitdor").map(String::as_str), Some("<bah bit door>"));
+        assert_eq!(map.get("Nova").map(String::as_str), Some("ˈnoʊvə"));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "uses the installed Kokoro model from settings.json; writes a WAV to NOVA_TTS_OUT"]
+    fn live_kokoro_reads_a_name_as_a_word() {
+        use base64::Engine;
+        let path = format!("{}\\com.novacode.novastars\\settings.json", std::env::var("APPDATA").unwrap_or_default());
+        let settings: crate::llm::Settings = serde_json::from_str(&std::fs::read_to_string(path).expect("settings.json")).unwrap();
+        let text = std::env::var("NOVA_TTS_TEXT").unwrap_or_else(|_| "Hi Babitdor, your report is ready.".into());
+        let audio = super::synth(&text, &settings).expect("Kokoro should speak");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(audio.base64).unwrap();
+        let seconds = (bytes.len() - 44) as f64 / 48_000.0;
+        println!("{text:?}: {seconds:.2} s of audio");
+        if let Ok(out) = std::env::var("NOVA_TTS_OUT") {
+            std::fs::write(&out, &bytes).unwrap();
+            println!("wrote {out}");
+        }
+        // Spelled letter by letter, this sentence runs far longer; read as words it's short.
+        assert!(seconds > 0.8 && seconds < 4.5, "{seconds} s");
+    }
+
+    #[test]
+    fn clips_lose_their_dead_air_but_keep_a_short_edge() {
+        let mut samples = vec![0.0; 24_000];
+        samples.extend(vec![0.5; 100]);
+        samples.extend(vec![0.0; 24_000]);
+        let trimmed = trim_silence(&samples);
+        assert_eq!(trimmed.len(), 100 + 2 * 960);
+        assert_eq!(trim_silence(&[0.0; 10]).len(), 10, "all-silent audio is left as is");
+    }
 
     #[test]
     fn samples_become_little_endian_i16_and_never_clip() {

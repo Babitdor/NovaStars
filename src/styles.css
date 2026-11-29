@@ -1044,3 +1044,54 @@ body:has(.card-window) { background: #0c1126; }
 .card-table th { color: #a9a4b8; font-weight: 600; }
 .card-3d { display: flex; flex-direction: column; height: 100%; }
 .card-3d-view { flex: 1; min-height: 240px; border-radius: 8px; overflow: hidden; }
+
+/* ---------- tasks ---------- */
+
+/* The board: chips of open tasks, one revealed step, everything else behind an expander. */
+.tasks { display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+.task-chips { display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+.task-chip { flex: none; max-width: 180px; font: inherit; font-size: 11.5px; padding: 4px 8px; border-radius: 999px;
+  border: 1px solid var(--line); background: rgba(255, 255, 255, 0.04); color: rgba(236, 238, 244, 0.78); cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: background 120ms ease, border-color 120ms ease; }
+.task-chip:hover { background: rgba(255, 255, 255, 0.09); color: #eceef4; }
+.task-chip[aria-selected="true"], .task-chip[aria-pressed="true"] { background: rgba(240, 149, 107, 0.16); border-color: rgba(240, 149, 107, 0.45); color: var(--paper); }
+.task-chip.new { display: inline-flex; align-items: center; gap: 4px; color: var(--dim); border-style: dashed; }
+.chip-count { margin-left: 5px; font-size: 10px; font-variant-numeric: tabular-nums; color: rgba(236, 238, 244, 0.45); }
+.task-new { display: flex; flex-direction: column; gap: 7px; }
+.segmented { display: flex; gap: 4px; }
+.segmented button { flex: 1 1 0; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  font: inherit; font-size: 11.5px; padding: 6px 8px; border-radius: 9px; border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.04); color: var(--dim); cursor: pointer; white-space: nowrap; overflow: hidden; }
+.segmented button:hover { background: rgba(255, 255, 255, 0.09); color: #eceef4; }
+.segmented button[aria-checked="true"] { background: rgba(240, 149, 107, 0.16); border-color: rgba(240, 149, 107, 0.45); color: var(--paper); }
+.segmented button svg { flex: none; }
+.segmented.small button { font-size: 10.5px; padding: 4px 7px; }
+textarea.task-input { min-height: 78px; resize: vertical; line-height: 1.5; }
+.task-card { display: flex; flex-direction: column; gap: 7px; }
+.task-head { display: flex; align-items: baseline; gap: 6px; }
+/* The goal is a sentence, not a label: it overrides the uppercase .task-label used in the header. */
+.task-head .task-label { flex: 1; text-transform: none; letter-spacing: 0.01em; font-size: 11.5px; color: rgba(236, 238, 244, 0.62); }
+.task-progress { height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.task-progress span { display: block; height: 100%; background: var(--accent); transition: width 200ms ease; }
+.task-extras { flex-wrap: wrap; gap: 2px; }
+.task-extras .ghost { font-size: 10.5px; padding: 4px 6px; }
+.task-finished { display: flex; flex-direction: column; gap: 7px; }
+.show-all { align-self: flex-start; }
+.step-list { display: flex; flex-direction: column; gap: 6px; }
+.step-list ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
+.step-list li { display: flex; align-items: center; gap: 5px; padding: 1px 3px; border-radius: 7px; }
+.step-list li.now { background: rgba(240, 149, 107, 0.12); }
+.step-list input[type="checkbox"] { flex: none; margin: 0; accent-color: var(--accent); }
+.step-edit { flex: 1; min-width: 0; font: inherit; font-size: 12.5px; padding: 3px 2px; border: 0; border-radius: 5px;
+  background: transparent; color: inherit; }
+.step-edit:focus { outline: 1px solid var(--line); }
+.step-list li.done .step-edit { color: var(--dim); text-decoration: line-through; }
+.finished-tasks summary { font-size: 11px; color: var(--dim); cursor: pointer; }
+.finished-tasks ul { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
+.finished-tasks li { display: flex; align-items: center; gap: 5px; color: var(--dim); }
+.finished-tasks li svg { flex: none; opacity: 0.6; }
+.link { flex: 1; min-width: 0; font: inherit; font-size: 12px; text-align: left; padding: 2px; border: 0;
+  background: transparent; color: #cbbfa9; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link:hover { color: var(--paper); text-decoration: underline; }
+.ghost.danger { align-self: flex-start; color: #ff9a85; }
+.ghost.danger:hover:not(:disabled) { background: rgba(255, 154, 133, 0.14); color: #ffb3a1; }

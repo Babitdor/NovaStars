@@ -32,6 +32,13 @@ No published pairing builds on Windows, so the crate is vendored and patched.
 4. **Owned tensors** — `TensorRef::from_array_view(&x)` became `Tensor::from_array(x)` wherever
    inputs cross `run_async`, whose rc.15 signature requires `'static` data.
 
+5. **Names read as words** — `src/g2p/letter_sound.rs` adds letter-to-sound rules, used in
+   `g2p/backend.rs` where Misaki would otherwise spell an unknown word letter by letter (no
+   eSpeak in this build). All-caps words of four letters or fewer stay spelled (acronyms).
+   `l_actrice_and_curmer_use_word_phones_not_spelling` also accepts the rules' `ˈkɚmɚ`.
+6. **User pronunciations** — `g2p/lexicon.rs` gains `set_user_lexicon`, a runtime word → IPA map
+   checked before every other source, so NovaStars' Settings edits apply without a restart.
+
 Everything else — G2P, tokenizer, voice-pack decoding, streaming, tests — is upstream code.
 
 ## Updating

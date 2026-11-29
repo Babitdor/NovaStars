@@ -5,29 +5,17 @@ import { useCompanion, type Attachment } from "./Companion";
 import { NovaAvatar, type Emotion } from "./NovaAvatar";
 import { SettingsPanel, DEFAULT_SETTINGS, LOOKS, type Settings } from "./Settings";
 import { Onboarding } from "./Onboarding";
+import { TasksPanel, useTaskBoard, activeTask, currentStep, EMPTY_BOARD, type Board } from "./Tasks";
 // Icons are decoration; the label beside them is what a screen reader and the smoke test read.
-import { Icon, Pin, Crosshair, SettingsIcon, MessageSquare, ListChecks, Check, Scissors, Sparkles,
-  TriangleAlert } from "./icons";
+import { Icon, Pin, Crosshair, SettingsIcon, MessageSquare, ListChecks, TriangleAlert } from "./icons";
 
 type Mode = "follow" | "pin";
 
-type TaskStep = { id: number; text: string; done: boolean };
-
-type TaskState = {
-  goal: string;
-  steps: TaskStep[];
-  cursor: number;
-  note: string | null;
-};
-
-type View = { mode: Mode; paused: boolean; task: TaskState };
-
-const EMPTY_TASK: TaskState = { goal: "", steps: [], cursor: 0, note: null };
-
+type View = { mode: Mode; paused: boolean; board: Board };
 
 export default function App() {
-  const [task, setTask] = useState<TaskState>(EMPTY_TASK);
-  const [goalInput, setGoalInput] = useState("");
+  const [loadedBoard, setLoadedBoard] = useState<Board>(EMPTY_BOARD);
+  const [board, setBoard] = useTaskBoard(loadedBoard);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<Mode>("follow");
@@ -66,7 +54,7 @@ export default function App() {
   useEffect(() => {
     invoke<View>("get_view")
       .then((v) => {
-        setTask(v.task);
+        setLoadedBoard(v.board ?? EMPTY_BOARD);
         setMode(v.mode);
         setPaused(v.paused);
       })
@@ -116,31 +104,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [radial, hovering, companion.dismissSelection]);
 
-  const current = task.steps[task.cursor] && !task.steps[task.cursor].done
-    ? task.steps[task.cursor]
-    : null;
-
-  const run = useCallback(async (fn: () => Promise<TaskState>) => {
-    setBusy(true);
-    setError(null);
-    try {
-      setTask(await fn());
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  const start = () => {
-    const goal = goalInput.trim();
-    if (!goal) return;
-    setGoalInput("");
-    run(() => invoke<TaskState>("start_task", { goal }));
-  };
-
-  const done = () => run(() => invoke<TaskState>("complete_current"));
-  const split = () => run(() => invoke<TaskState>("split_current"));
+  const task = activeTask(board);
 
   const toggleMode = () => {
     invoke("set_mode", { mode: mode === "follow" ? "pin" : "follow" }).catch(() => {});
@@ -162,8 +126,7 @@ export default function App() {
   };
 
   const statusLabel = paused ? "Paused" : mode === "follow" ? "Following" : "Pinned";
-  const finished = task.goal !== "" && current === null;
-  const doneCount = task.steps.filter((s) => s.done).length;
+  const doneCount = task ? task.steps.filter((s) => s.done).length : 0;
   // Happy is a short reaction to a fresh answer, not a permanent mood.
   // The face follows what Nova just said: a grin for good news, a frown for bad, briefly.
   const [mood, setMood] = useState<Emotion | null>(null);
@@ -175,6 +138,17 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [companion.replyId]);
   const happy = mood === "happy";
+  const finishedNow = Boolean(task && task.steps.length > 0 && !currentStep(task));
+  const [wasFinished, setWasFinished] = useState(finishedNow);
+  useEffect(() => {
+    if (finishedNow && !wasFinished) {
+      setMood("happy");
+      const timer = window.setTimeout(() => setMood(null), 2500);
+      setWasFinished(true);
+      return () => window.clearTimeout(timer);
+    }
+    if (!finishedNow && wasFinished) setWasFinished(false);
+  }, [finishedNow, wasFinished]);
 
   // A look tints every avatar in this window.
   useEffect(() => {
@@ -327,7 +301,7 @@ export default function App() {
         <span className="status-label">
           <span className={`status-dot ${orbState}`} aria-hidden="true" />
           <span className="status-text">{statusLabel}</span>
-          {task.steps.length > 0 && <span className="status-count">{doneCount}/{task.steps.length}</span>}
+          {task && task.steps.length > 0 && <span className="status-count" title={task.goal}>{doneCount}/{task.steps.length}</span>}
         </span>
         <div className="header-actions">
           <button className="ghost" onClick={toggleMode} title="Toggle Follow / Pin">
@@ -357,39 +331,10 @@ export default function App() {
       {touring ? <Onboarding settings={settings} setSettings={setSettings} onFinish={saveSettings} />
       : showSettings ? <SettingsPanel settings={settings} setSettings={setSettings} onSave={() => saveSettings()}
           onRetour={() => { setShowSettings(false); setTouring(true); }} refreshMemory={companion.refreshMemory} />
-      : tab === "companion" ? companion.content : finished || task.goal === "" ? (
-        <div className="goal-row">
-          <input
-            className="task-input"
-            aria-label="Task goal"
-            autoFocus
-            placeholder="What are you putting off right now?"
-            value={goalInput}
-            onChange={(e) => setGoalInput(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && start()}
-            disabled={busy}
-          />
-          {/* Enter still works; the button is there so the field does not look like a dead end. */}
-          <button className="primary" onClick={start} disabled={busy || !goalInput.trim()}>
-            <Icon icon={Sparkles} />Plan
-          </button>
-        </div>
-      ) : current ? (
-        <div className="step-card">
-          <div className="task-label">{task.goal}</div>
-          <div className="step-text">{busy ? "Nova is thinking..." : current.text}</div>
-          <div className="row">
-            <button className="primary" onClick={done} disabled={busy}>
-              <Icon icon={Check} />Done
-            </button>
-            <button className="secondary" onClick={split} disabled={busy}>
-              <Icon icon={Scissors} />Split smaller
-            </button>
-          </div>
-        </div>
-      ) : null}
+      : tab === "companion" ? companion.content
+      : <TasksPanel board={board} setBoard={setBoard} busy={busy} setBusy={setBusy} onError={setError}
+          onHelp={(prompt) => { setTab("companion"); companion.send(prompt); }} />}
 
-      {task.note && !showSettings && tab === "tasks" && <div className="note">{task.note}</div>}
       {error && <div className="error" role="alert">
         <Icon icon={TriangleAlert} /><span>{error}</span>
       </div>}

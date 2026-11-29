@@ -66,7 +66,7 @@ struct PreviousForeground(std::sync::atomic::AtomicIsize);
 #[derive(Default)]
 struct PendingAsks(Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<bool>>>);
 
-use tasks::{TaskState, TaskStep};
+use tasks::TaskState;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -75,14 +75,17 @@ pub enum Mode {
     Pin,
 }
 
-/// Everything Nova persists between restarts: movement preference plus the
-/// one revealed step. Model/API settings live separately in settings.json.
+/// Everything Nova persists between restarts: movement preference plus the task board.
+/// Model/API settings live separately in settings.json.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Store {
     pub mode: Mode,
     pub paused: bool,
+    /// The single task older versions kept; moved onto the board when the store loads.
+    #[serde(skip_serializing)]
     pub task: TaskState,
+    pub board: tasks::TaskBoard,
 }
 
 impl Default for Store {
@@ -91,6 +94,7 @@ impl Default for Store {
             mode: Mode::Follow,
             paused: false,
             task: TaskState::default(),
+            board: tasks::TaskBoard::default(),
         }
     }
 }
@@ -566,7 +570,10 @@ fn write_atomic<T: Serialize>(path: PathBuf, value: &T) -> Result<(), String> {
 }
 
 fn load_store(app: &AppHandle) -> Store {
-    state_path(app).map(read_or_default).unwrap_or_default()
+    let mut store: Store = state_path(app).map(read_or_default).unwrap_or_default();
+    let old = std::mem::take(&mut store.task);
+    store.board.migrate(&old);
+    store
 }
 
 fn persist_store(app: &AppHandle, store: &Store) -> Result<(), String> {
@@ -606,13 +613,18 @@ fn grounding(settings: &llm::Settings) -> String {
     String::new()
 }
 
-fn update_task(app: &AppHandle, f: impl FnOnce(&mut TaskState)) -> Result<TaskState, String> {
+/// Changes the board, saves it, and tells every window (the agent may be the one changing it).
+pub(crate) fn update_board<T>(app: &AppHandle, f: impl FnOnce(&mut tasks::TaskBoard) -> Result<T, String>) -> Result<T, String> {
     let shared = app.state::<SharedStore>();
     let mut store = shared.lock().unwrap();
-    f(&mut store.task);
-    let task = store.task.clone();
+    let out = f(&mut store.board)?;
     persist_store(app, &store)?;
-    Ok(task)
+    let _ = app.emit("nova-tasks", &store.board);
+    Ok(out)
+}
+
+pub(crate) fn board(app: &AppHandle) -> tasks::TaskBoard {
+    app.state::<SharedStore>().lock().unwrap().board.clone()
 }
 
 fn push_state(app: &AppHandle) {
@@ -627,16 +639,6 @@ fn push_state(app: &AppHandle) {
     );
 }
 
-/// Run a blocking provider call off the UI thread.
-async fn run_llm(
-    settings: llm::Settings,
-    call: fn(&llm::Settings, &str) -> Result<Vec<String>, String>,
-    input: String,
-) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || call(&settings, &input))
-        .await
-        .map_err(|e| format!("Nova couldn't finish that: {e}"))?
-}
 
 #[tauri::command]
 fn set_mode(app: AppHandle, mode: Mode) -> Result<(), String> {
@@ -671,7 +673,7 @@ fn set_paused(app: AppHandle, paused: bool) -> Result<(), String> {
 pub struct View {
     pub mode: Mode,
     pub paused: bool,
-    pub task: TaskState,
+    pub board: tasks::TaskBoard,
 }
 
 #[tauri::command]
@@ -681,52 +683,91 @@ fn get_view(app: AppHandle) -> View {
     View {
         mode: store.mode,
         paused: store.paused,
-        task: store.task.clone(),
+        board: store.board.clone(),
     }
 }
 
-/// Advisory only: asks the model for micro-steps. Nova never touches the
-/// user's apps, input devices or windows.
+/// Nova plans the steps with the saved Local / Auto / Cloud model; `tiny` asks for 2-5 minute
+/// steps, otherwise 10-30 minute ones. The new task becomes the active one.
 #[tauri::command]
-async fn decompose_task(app: AppHandle, goal: String) -> Result<Vec<TaskStep>, String> {
+async fn plan_task(app: AppHandle, goal: String, tiny: bool) -> Result<tasks::TaskBoard, String> {
     let goal = goal.trim().to_string();
     if goal.is_empty() {
         return Err("Give Nova something to work with first.".to_string());
     }
-    let texts = run_llm(current_settings(&app), llm::decompose, goal.clone()).await?;
-    Ok(TaskState::from_texts(&goal, texts).steps)
+    let routed = companion::route_saved(&current_settings(&app))?;
+    let planned = goal.clone();
+    let texts = tauri::async_runtime::spawn_blocking(move || llm::decompose(&routed, &planned, tiny))
+        .await
+        .map_err(|e| format!("Nova couldn't finish that: {e}"))??;
+    update_board(&app, |board| board.add(TaskState::from_texts(&goal, texts)))?;
+    Ok(board(&app))
+}
+
+/// A task with the user's own steps, one per line — no model involved.
+#[tauri::command]
+fn add_task(app: AppHandle, goal: String, steps: Vec<String>) -> Result<tasks::TaskBoard, String> {
+    update_board(&app, |board| board.add(TaskState::from_texts(&goal, steps)))?;
+    Ok(board(&app))
+}
+
+/// Everything the Tasks tab can do to a task, in one place.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TaskEdit {
+    Done,
+    Skip,
+    Undo,
+    Activate,
+    Delete,
+    Toggle { step: u64, done: bool },
+    Rename { step: u64, text: String },
+    Remove { step: u64 },
+    Add { text: String },
 }
 
 #[tauri::command]
-async fn start_task(app: AppHandle, goal: String) -> Result<TaskState, String> {
-    let goal = goal.trim().to_string();
-    if goal.is_empty() {
-        return Err("Give Nova something to work with first.".to_string());
-    }
-    let texts = run_llm(current_settings(&app), llm::decompose, goal.clone()).await?;
-    let task = TaskState::from_texts(&goal, texts);
-    update_task(&app, move |t| *t = task)
+fn edit_task(app: AppHandle, id: u64, edit: TaskEdit) -> Result<tasks::TaskBoard, String> {
+    update_board(&app, |board| {
+        if let TaskEdit::Activate = edit {
+            return Ok(board.activate(id));
+        }
+        if let TaskEdit::Delete = edit {
+            return Ok(board.delete(id));
+        }
+        let task = board.get_mut(id).ok_or("That task is gone.")?;
+        Ok(match edit {
+            TaskEdit::Done => task.complete_current().is_some(),
+            TaskEdit::Skip => task.skip_current(),
+            TaskEdit::Undo => task.undo(),
+            TaskEdit::Toggle { step, done } => task.set_done(step, done),
+            TaskEdit::Rename { step, text } => task.rename(step, &text),
+            TaskEdit::Remove { step } => task.remove(step),
+            TaskEdit::Add { text } => task.add(&text),
+            TaskEdit::Activate | TaskEdit::Delete => unreachable!(),
+        })
+    })?;
+    Ok(board(&app))
 }
 
+/// "Smaller": the model splits the revealed step of a task into 2-3 tinier ones.
 #[tauri::command]
-fn complete_current(app: AppHandle) -> Result<TaskState, String> {
-    update_task(&app, |t| {
-        t.complete_current();
-    })
-}
-
-#[tauri::command]
-async fn split_current(app: AppHandle) -> Result<TaskState, String> {
-    let step = {
-        let shared = app.state::<SharedStore>();
-        let store = shared.lock().unwrap();
-        store.task.current().map(|s| s.text.clone())
-    }
-    .ok_or_else(|| "Nothing to split right now.".to_string())?;
-    let texts = run_llm(current_settings(&app), llm::split_step, step).await?;
-    update_task(&app, move |t| {
-        t.replace_current(texts);
-    })
+async fn split_task_step(app: AppHandle, id: u64) -> Result<tasks::TaskBoard, String> {
+    let step = board(&app)
+        .tasks
+        .iter()
+        .find(|t| t.id == id)
+        .and_then(|t| t.current().map(|s| s.text.clone()))
+        .ok_or_else(|| "Nothing to split right now.".to_string())?;
+    let routed = companion::route_saved(&current_settings(&app))?;
+    let texts = tauri::async_runtime::spawn_blocking(move || llm::split_step(&routed, &step))
+        .await
+        .map_err(|e| format!("Nova couldn't finish that: {e}"))??;
+    update_board(&app, |board| {
+        let task = board.get_mut(id).ok_or("That task is gone.")?;
+        Ok(task.replace_current(texts))
+    })?;
+    Ok(board(&app))
 }
 
 #[tauri::command]
@@ -1339,10 +1380,10 @@ pub fn run() {
             set_mode,
             set_paused,
             get_view,
-            decompose_task,
-            start_task,
-            complete_current,
-            split_current,
+            plan_task,
+            add_task,
+            edit_task,
+            split_task_step,
             load_settings,
             live_state,
             save_settings,

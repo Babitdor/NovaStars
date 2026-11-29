@@ -5,7 +5,9 @@ mod backend;
 pub mod capability;
 #[path = "g2p/espeak_cli.rs"]
 mod espeak_cli;
+mod letter_sound;
 mod lexicon;
+pub use lexicon::set_user_lexicon;
 #[path = "g2p/phonemize_js.rs"]
 mod phonemize_js;
 
@@ -811,6 +813,17 @@ mod tests {
     }
 
     #[test]
+    fn unknown_names_are_read_as_words_and_acronyms_still_spelled() -> Result<(), super::G2PError> {
+        // NovaStars patch: the letter-to-sound fallback, through the real pipeline.
+        let p = super::g2p("Hi Babitdor, your API key is ready.", false)?;
+        println!("{p}");
+        assert!(p.contains("bæbɪtdɔɹ"), "the name should be read as one word: {p:?}");
+        let spelled = super::g2p("API", false)?;
+        assert!(spelled.split_whitespace().count() >= 1 && !spelled.contains("æpɪ"), "API stays spelled: {spelled:?}");
+        Ok(())
+    }
+
+    #[test]
     fn shout_case_text_uses_dictionary_not_spelling() -> Result<(), super::G2PError> {
         let p = super::g2p("TEXT.", false)?;
         assert!(
@@ -995,8 +1008,10 @@ mod tests {
             !p.contains("ˈɛl ˈA sˈiː tˈiː"),
             "should not letter-spell L'Actrice: {p:?}"
         );
+        // NovaStars patch: the letter-to-sound fallback reads it /ˈkɚmɚ/ — the same "KUR-mer",
+        // in the r-coloured vowel symbol instead of the hyphen split's.
         assert!(
-            p.contains("kˈɜː") && p.contains("mˈɜː"),
+            (p.contains("kˈɜː") && p.contains("mˈɜː")) || p.contains("ˈkɚmɚ"),
             "Curmer should recover Cur-mer-style phones: {p:?}"
         );
         assert!(

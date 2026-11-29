@@ -107,6 +107,25 @@ fn hyphen_split_misaki_fallback(token: &str, british: bool) -> Option<String> {
     best_s
 }
 
+/// NovaStars patch: a word worth reading as a word — not an all-caps acronym of four letters or
+/// fewer ("API", "URL" stay spelled), not a dictionary word.
+fn readable_name(word: &str) -> bool {
+    let letters = word.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    letters >= 2
+        && word.chars().all(|c| c.is_ascii_alphabetic() || c == '\'')
+        && (word.chars().any(|c| c.is_ascii_lowercase()) || letters > 4)
+        && !cmudict_has_entry(&word.to_ascii_lowercase())
+}
+
+/// Spelled-out output for a short word too (`looks_like_letter_spelling` only judges 5+ letters).
+fn spelled_out(word: &str, ipa: &str) -> bool {
+    let n = word.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let chunks = ipa.split_whitespace().count();
+    looks_like_letter_spelling(word, ipa)
+        || ((2..5).contains(&n) && chunks >= 2 && chunks + 1 >= n)
+        || sanitize_espeak_ipa_phrase(&crate::letters_to_ipa(word)) == ipa
+}
+
 /// Per-word Misaki with hyphen retry for letter-spelled OOV; [`misaki_phonemize_segment`] for phrases.
 pub(crate) fn misaki_phonemize_word_oov_retry(word: &str, british: bool) -> String {
     if let Some(ipa) = lexicon_lookup(word) {
@@ -128,8 +147,21 @@ pub(crate) fn misaki_phonemize_word_oov_retry(word: &str, british: bool) -> Stri
     }
 
     let phonemes = misaki_phonemize_segment(word, british);
+    // NovaStars patch: an unknown name is read by letter-to-sound rules instead of spelled.
+    let rules = || readable_name(word).then(|| super::letter_sound::word_ipa(word)).flatten();
     if phonemes.is_empty() {
-        return phonemes;
+        return rules().unwrap_or(phonemes);
+    }
+    if readable_name(word) && spelled_out(word, &phonemes) {
+        if let Some(raw) = espeak_cli::word_ipa(word, british) {
+            let s = sanitize_espeak_ipa_phrase(raw.trim());
+            if !s.is_empty() && !s.contains('❓') && !spelled_out(word, &s) {
+                return s;
+            }
+        }
+        if let Some(ipa) = rules() {
+            return ipa;
+        }
     }
     if looks_like_letter_spelling(word, &phonemes) {
         if let Some(raw) = espeak_cli::word_ipa(word, british) {
@@ -335,6 +367,13 @@ impl EnglishG2pBackend for HybridEnglishBackend {
             (!p.is_empty()).then_some(p)
         };
 
+        if phonemes.is_empty() || phonemes == letter_fallback {
+            if readable_name(token) {
+                if let Some(p) = super::letter_sound::word_ipa(token) {
+                    return Ok(p);
+                }
+            }
+        }
         if phonemes.is_empty() {
             if let Some(p) = try_lowercase_misaki() {
                 return Ok(p);

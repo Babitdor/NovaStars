@@ -329,6 +329,36 @@ fn companion_specs(allow_actions: bool, lite: bool) -> Vec<Spec> {
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
         },
         Spec {
+            name: "list_tasks",
+            description: "The user's tasks: each goal, progress, and the next step of the active one. Use it for \"what's next?\" or \"what am I working on?\".",
+            parameters: serde_json::json!({ "type": "object", "properties": {} }),
+        },
+        Spec {
+            name: "add_task",
+            description: "Add a task the user wants to work through, broken into steps you write: 3 to 7 small, concrete steps in order, each starting with a verb (2-5 minutes each unless they ask for bigger ones). It becomes the active task.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string", "description": "The goal in a few words" },
+                    "steps": { "type": "array", "items": { "type": "string" }, "maxItems": 12 }
+                },
+                "required": ["goal", "steps"]
+            }),
+        },
+        Spec {
+            name: "task_step",
+            description: "Move a task along: done (the current step is finished), skip (park it for later), undo (take back the last done), split (replace the current step with the smaller steps you give), or activate (make that task the active one).",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["done", "skip", "undo", "split", "activate"] },
+                    "task": { "type": "integer", "description": "Task id from list_tasks; omit for the active task" },
+                    "steps": { "type": "array", "items": { "type": "string" }, "description": "split: 2-3 smaller steps" }
+                },
+                "required": ["action"]
+            }),
+        },
+        Spec {
             name: "use_skill",
             description: "Read the steps of one of your skills (listed in the prompt) before following it.",
             parameters: serde_json::json!({
@@ -465,6 +495,52 @@ fn companion_tool(
             }
             Ok(text)
         }
+        "list_tasks" => match app {
+            Some(app) => Ok(crate::board(app).text()),
+            None => Err("Tasks need the running app.".into()),
+        },
+        "add_task" => match app {
+            Some(app) => {
+                let steps: Vec<String> = args.get("steps").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let task = crate::tasks::TaskState::from_texts(&arg(args, "goal"), steps);
+                crate::update_board(app, |board| board.add(task)).map(|id| {
+                    let board = crate::board(app);
+                    let summary = board.tasks.iter().find(|t| t.id == id).map(|t| t.summary()).unwrap_or_default();
+                    format!("Added task {id} and made it active: {summary}")
+                })
+            }
+            None => Err("Tasks need the running app.".into()),
+        },
+        "task_step" => match app {
+            Some(app) => {
+                let action = arg(args, "action");
+                let steps: Vec<String> = args.get("steps").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                crate::update_board(app, |board| {
+                    let id = args.get("task").and_then(|v| v.as_u64()).or(board.active).ok_or("There is no active task.")?;
+                    if action == "activate" {
+                        return if board.activate(id) { Ok(()) } else { Err(format!("There is no task {id}.")) };
+                    }
+                    let task = board.get_mut(id).ok_or_else(|| format!("There is no task {id}."))?;
+                    let changed = match action.as_str() {
+                        "done" => task.complete_current().is_some(),
+                        "skip" => task.skip_current(),
+                        "undo" => task.undo(),
+                        "split" => task.replace_current(steps),
+                        other => return Err(format!("Unknown action {other}; use done, skip, undo, split or activate.")),
+                    };
+                    if changed { Ok(()) } else { Err("Nothing changed: the task may be finished, or the split had no steps.".into()) }
+                })
+                .map(|_| {
+                    let board = crate::board(app);
+                    board.tasks.iter().find(|t| Some(t.id) == board.active).map_or("Done.".into(), |t| format!("Now: {}", t.summary()))
+                })
+            }
+            None => Err("Tasks need the running app.".into()),
+        },
         "use_skill" => crate::skills::read(&data, brain.map(|b| b.root.as_path()), &arg(args, "name")),
         "show_card" => match app {
             Some(app) => crate::cards::show(app, &arg(args, "kind"), &arg(args, "title"), args.get("data").cloned().unwrap_or_default())
@@ -617,7 +693,8 @@ pub fn execute(
             screen(app, name, args, allow_actions, skip_allow, confirm)
         }
         "set_reminder" | "list_reminders" | "cancel_reminder" | "snooze_reminder" | "start_focus" | "stop_focus"
-        | "use_skill" | "save_skill" | "show_card" | "send_agent" | "install_skill" | "add_connection" => companion_tool(app, brain, name, args, allow_actions, skip_allow, confirm),
+        | "use_skill" | "save_skill" | "show_card" | "send_agent" | "install_skill" | "add_connection"
+        | "list_tasks" | "add_task" | "task_step" => companion_tool(app, brain, name, args, allow_actions, skip_allow, confirm),
         other => Outcome { image: None, content: format!("There is no tool named {other}.") },
     }
 }

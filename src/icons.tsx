@@ -8,7 +8,7 @@ export {
   ChevronDown, ChevronUp, Maximize2, ArrowUp, LoaderCircle, Eye, EyeOff, ScreenShare,
   ScreenShareOff, Crop, Type, Paperclip, Clipboard, Cpu, Cloud, Keyboard, Mic, FileText,
   ShieldCheck, MousePointerClick, Settings as SettingsIcon, AppWindow, Plus, X,
-  Bell, Timer, Trash2, ArrowLeft, ArrowRight, Phone, PhoneOff, Plug, RefreshCw, Palette,
+  Bell, Timer, Trash2, ArrowLeft, ArrowRight, Phone, PhoneOff, Plug, RefreshCw, Palette, SkipForward, Undo2,
 } from "lucide-react";
 
 // 13px, hairline stroke: the panel's copy is 11-13px, so a thicker glyph would shout.

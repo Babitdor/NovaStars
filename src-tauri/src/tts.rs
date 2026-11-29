@@ -330,6 +330,14 @@ pub struct SentenceSplitter {
 /// A sentence longer than this is cut at the last space: a 400-character single sentence would
 /// synthesize for too long and hold the next one hostage.
 const MAX_SENTENCE: usize = 300;
+/// How much waiting text one synthesis may take after the first sentence.
+const BATCH_CHARS: usize = 280;
+
+/// Abbreviations whose period is not a sentence end (lower case, with the period).
+const ABBREVIATIONS: &[&str] = &[
+    "e.g.", "i.e.", "etc.", "vs.", "mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "jr.", "sr.",
+    "approx.", "no.", "fig.", "inc.", "ltd.", "co.", "dept.", "est.", "min.", "max.", "a.m.", "p.m.",
+];
 
 impl SentenceSplitter {
     pub fn new() -> Self {
@@ -433,6 +441,12 @@ fn sentence_end(text: &str) -> Option<usize> {
                 // The period in a numbered list item is not the end of a sentence.
                 continue;
             }
+            let word_start = text[..index].rfind(char::is_whitespace).map_or(0, |at| at + 1);
+            let word = text[word_start..=index].trim_start_matches(['(', '"', '\'', '“']).to_lowercase();
+            let initial = word.chars().count() == 2 && word.starts_with(|c: char| c.is_alphabetic());
+            if ABBREVIATIONS.contains(&word.as_str()) || initial {
+                continue;
+            }
         }
         let mut end = index + 1;
         // Keep closing quotes and brackets with the sentence they close.
@@ -466,7 +480,13 @@ fn speakable(text: &str) -> String {
             .or_else(|| first.strip_suffix(')'))
             .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()));
         let is_list = ["- ", "* ", "+ "].iter().any(|mark| trimmed.starts_with(mark)) || numbered;
-        let mut spoke = strip_markdown(trimmed);
+        let item = if is_list {
+            trimmed.trim_start_matches(['-', '*', '+']).trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches(['.', ')']).trim()
+        } else {
+            trimmed
+        };
+        let mut spoke = strip_markdown(item);
         if spoke.contains("://") {
             spoke = spoke
                 .split_whitespace()
@@ -474,15 +494,77 @@ fn speakable(text: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(" ");
         }
-        if is_list || spoke.trim().is_empty() {
+        if spoke.trim().is_empty() {
             continue;
+        }
+        // A list item is its own short sentence, so it gets the pause a period gives.
+        if is_list && spoke.trim_end().ends_with(|c: char| c.is_alphanumeric()) {
+            spoke = format!("{}.", spoke.trim_end());
         }
         if !spoken.is_empty() {
             spoken.push(' ');
         }
         spoken.push_str(spoke.trim());
     }
-    spoken
+    say_it(&spoken)
+}
+
+/// Text as a person would read it aloud: abbreviations, symbols and ordinals become words, and
+/// emoji are dropped rather than read by name.
+fn say_it(text: &str) -> String {
+    use std::sync::LazyLock;
+    static WORDS: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|| {
+        [
+            (r"(?i)\be\.g\.", "for example"),
+            (r"(?i)\bi\.e\.", "that is"),
+            (r"(?i)\betc\.", "et cetera"),
+            (r"(?i)\bvs\.?(\s)", "versus$1"),
+            (r"(?i)\bapprox\.", "approximately"),
+            (r"\bMr\.", "Mister"),
+            (r"\bMrs\.", "Missus"),
+            (r"\bDr\.", "Doctor"),
+            (r"(\d)\s?%", "$1 percent"),
+            (r"(\d)\s?°C\b", "$1 degrees Celsius"),
+            (r"(\d)\s?°F\b", "$1 degrees Fahrenheit"),
+            (r"(\d)\s?°", "$1 degrees"),
+            (r"\s&\s", " and "),
+            (r"\s(?:->|→|=>)\s", " to "),
+            (r"\s\+\s", " plus "),
+            (r"\s=\s", " equals "),
+            (r"~\s?(\d)", "about $1"),
+            // Letters only: 11/29 and 1/2 are dates and fractions, not choices.
+            (r"([A-Za-z])/([A-Za-z])", "$1 or $2"),
+        ]
+        .into_iter()
+        .map(|(pattern, words)| (regex::Regex::new(pattern).expect("speech pattern"), words))
+        .collect()
+    });
+    static ORDINAL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\b(\d{1,2})(st|nd|rd|th)\b").expect("ordinal pattern"));
+    let mut out = text.chars().filter(|c| !is_emoji(*c)).collect::<String>();
+    for (pattern, words) in WORDS.iter() {
+        out = pattern.replace_all(&out, *words).into_owned();
+    }
+    out = ORDINAL
+        .replace_all(&out, |caps: &regex::Captures| {
+            caps[1].parse::<usize>().ok().and_then(ordinal_word).map_or_else(|| caps[0].to_string(), str::to_string)
+        })
+        .into_owned();
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0xFE0F | 0x200D)
+}
+
+fn ordinal_word(n: usize) -> Option<&'static str> {
+    const WORDS: [&str; 32] = [
+        "", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
+        "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth", "seventeenth",
+        "eighteenth", "nineteenth", "twentieth", "twenty-first", "twenty-second", "twenty-third",
+        "twenty-fourth", "twenty-fifth", "twenty-sixth", "twenty-seventh", "twenty-eighth",
+        "twenty-ninth", "thirtieth", "thirty-first",
+    ];
+    WORDS.get(n).copied().filter(|word| !word.is_empty())
 }
 
 fn strip_markdown(text: &str) -> String {
@@ -562,11 +644,27 @@ pub(crate) fn start_streaming(
     let stop_flag = stop.clone();
     std::thread::spawn(move || {
         let mut seq = 0u32;
-        for sentence in queue {
+        let mut first = true;
+        while let Ok(mut text) = queue.recv() {
+            // The first sentence goes out alone so the voice starts quickly. After that, every
+            // sentence already waiting is spoken in one breath: the intonation carries across
+            // them instead of resetting, and there are fewer seams between clips.
+            if !first {
+                while text.chars().count() < BATCH_CHARS {
+                    match queue.try_recv() {
+                        Ok(more) => {
+                            text.push(' ');
+                            text.push_str(&more);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            first = false;
             if stop_flag.load(Ordering::Acquire) {
                 break;
             }
-            speak_one(&worker, &engine, &sentence, id, &mut seq);
+            speak_one(&worker, &engine, &text, id, &mut seq);
         }
         clear_stream(id);
     });
@@ -722,14 +820,16 @@ mod tests {
     }
 
     #[test]
-    fn code_fences_lists_and_urls_are_not_read_aloud() {
+    fn code_fences_and_urls_are_not_read_aloud_but_list_items_are() {
+        // List items used to be skipped, which left gaps in the answer; they are read now,
+        // without their bullets or numbers.
         assert_eq!(
             split(&[
                 "Before. ```rust\nconst secret = 1;\n```\n",
-                "- do not read this\n1. nor this\n",
+                "- read this\n1. and this\n",
                 "[Read the docs](https://example.org) now."
             ]),
-            ["Before.", "Read the docs now."]
+            ["Before.", "read this. and this. Read the docs now."]
         );
     }
 
@@ -920,6 +1020,21 @@ mod tests {
     #[test]
     fn speakable_keeps_link_words_and_drops_urls_and_lists() {
         let plain = speakable("See [the docs](https://example.com) for details.\n- first\n1. second\nhttps://alone.example\nDone.");
-        assert_eq!(plain, "See the docs for details. Done.");
+        assert_eq!(plain, "See the docs for details. first. second. Done.");
+    }
+
+    #[test]
+    fn text_is_said_the_way_a_person_reads_it() {
+        assert_eq!(say_it("Use tabs, e.g. in Go & Rust (approx. 90% of files)."), "Use tabs, for example in Go and Rust (approximately 90 percent of files).");
+        assert_eq!(say_it("Meet Dr. Lee on the 3rd at 21°C 🙂"), "Meet Doctor Lee on the third at 21 degrees Celsius");
+        assert_eq!(say_it("Pick read/write, A -> B"), "Pick read or write, A to B");
+        assert_eq!(say_it("the 45th and 1st"), "the 45th and first");
+    }
+
+    #[test]
+    fn abbreviations_and_initials_do_not_end_a_sentence() {
+        let mut splitter = SentenceSplitter::new();
+        let spoken = splitter.push("Try a tool, e.g. Notepad. Ask Dr. Lee and J. Smith today. Next one");
+        assert_eq!(spoken, ["Try a tool, for example Notepad.", "Ask Doctor Lee and J. Smith today."]);
     }
 }
