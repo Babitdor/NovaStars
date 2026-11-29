@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Nova companion window capabilities",
+  "windows": ["main", "ghost", "snip"],
+  "permissions": ["core:default"]
+}
