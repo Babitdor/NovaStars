@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::companion::{Image, MAX_CONTEXT};
+use crate::companion::Image;
 
 fn post_image(endpoint: &str, path: &str, image: &Image) -> Result<Value, String> {
     let mut url = reqwest::Url::parse(endpoint).map_err(|_| "Invalid local perception URL.")?;
@@ -37,7 +37,11 @@ fn post_image(endpoint: &str, path: &str, image: &Image) -> Result<Value, String
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
+// Snips go to the vision model now, so PaddleOCR is only kept as a benchmark baseline
+// against the Windows engine that Alt-hover inspection still uses.
+#[cfg(test)]
 pub fn paddle_ocr(endpoint: &str, image: &Image) -> Result<String, String> {
+    use crate::companion::MAX_CONTEXT;
     let value = post_image(endpoint, "/ocr", image)?;
     let text = value["text"]
         .as_str()

@@ -71,7 +71,7 @@ ollama pull qwen3.5:0.8b
 
 New installations use the same 0.8B Ollama model for text and vision. Existing model choices remain in place. **Setup** lets you pick separate text and vision models, test Ollama, or independently configure and test an OpenAI-compatible cloud endpoint. A cloud model must support image inputs for screenshot questions and mouse previews. If you use environment variables, `NOVA_VISION_MODEL` overrides the local vision model and `NOVA_CLOUD_BASE_URL`, `NOVA_CLOUD_MODEL`, and `NOVA_CLOUD_API_KEY` override the cloud fields.
 
-For push-to-talk, install [whisper.cpp](https://github.com/ggml-org/whisper.cpp), download a quantized model such as `tiny.en-q5_1` for English or `tiny-q5_1` for other languages, and enter the model and executable paths in **Setup**. Nova runs Whisper locally with two CPU threads. You can also set the paths in the PowerShell session you launch Nova from:
+For push-to-talk, install [whisper.cpp](https://github.com/ggml-org/whisper.cpp), download a quantized model such as `tiny.en-q5_1` for English or `tiny-q5_1` for other languages, and enter the model and executable paths in **Setup**. Nova finds `whisper-cli.exe` on `PATH` or in the usual build folders and picks the smallest quantized `ggml-*.bin` model it can see, so **Setup** is only needed to override that choice. Whisper runs locally with two CPU threads. You can also set the paths in the PowerShell session you launch Nova from:
 
 ```powershell
 $env:NOVA_WHISPER_CLI = 'C:\whisper\whisper-cli.exe'
@@ -79,19 +79,19 @@ $env:NOVA_WHISPER_MODEL = 'C:\whisper\models\ggml-tiny.en-q5_1.bin'
 npm run tauri dev
 ```
 
-Nova uses the second mouse side button when Whisper is configured. Allow WebView2 access to the microphone when prompted. Windows OCR uses the installed recognition languages in your Windows language settings.
+Nova records while you hold **Ctrl+Alt+V** or the second mouse side button, when Whisper is configured. Allow WebView2 access to the microphone when prompted. Alt-hover screen inspection uses Windows OCR with the installed recognition languages in your Windows language settings.
 
 ## Desktop controls
 
 | Action | How to use it |
 | --- | --- |
 | Inspect the screen | Hold **Alt** and rest the pointer over the region for half a second. Nova opens with the OCR text attached for review. |
-| Snip a screen region | Click **Snip image** or **Snip text**, then drag a rectangle over the display. Image snips attach the selected pixels. Text snips extract text with Windows OCR and can use the text model. Press **Esc** to cancel the selection. |
+| Snip a screen region | Click **Snip image** or **Snip text**, then drag a rectangle over the display. Both attach the selected pixels for the vision model; **Snip text** only labels them as text. A text snip therefore needs a vision model, and the Cloud tier sends the crop to the configured provider. Press **Esc** to cancel the selection. |
 | Share a window or display | **Share a window** opens the Windows screen picker. **Share this display** selects the monitor under Nova. Nova takes one frame per submitted question. Use **Stop sharing** to clear the source. The explicit **Cloud** tier sends frames to the configured remote provider. |
 | Use the mouse | In **Mouse control**, try an exact action such as `click "Save"` while working in the target app. Nova can resolve a unique Windows accessibility control locally. Other requests use vision. Check the target and approve one click or move. **Cancel** or **Esc** discards the preview. |
 | Act on selected text | Select text in an app that exposes it through Windows UI Automation. Nova offers relevant actions around the character. Click Nova or press **Esc** to dismiss the menu. |
 | Drop context | Drop a UTF-8 text file up to 64 KB, a PNG/JPEG/WebP up to 4 MB, or a public HTTP(S) link. Nova attaches a text excerpt where the page permits it and keeps the URL when a preview fails. |
-| Dictate | Hold the second mouse side button, speak, and release. Nova transcribes locally and streams a local answer. It includes screen OCR from the pointed region when available. |
+| Dictate | Hold **Ctrl+Alt+V** or the second mouse side button, speak, and release. Nova transcribes locally and streams a local answer. It includes screen OCR from the pointed region when available. |
 | Suggest text at the caret | Press **Ctrl+Alt+G** in a supported editable field. Nova streams a continuation, or a rewrite if text is selected. Press **Tab** once the suggestion is ready, or **Esc** to dismiss. The field, caret, and text must still match before Nova inserts it. |
 | Browse copied text | **Alt+scroll** over Nova to cycle through the last eight distinct text items copied while Nova was running. Format JSON or extract regex matches, then copy the result for pasting. Clipboard history lives in memory. |
 | Watch a process or download | Under **Clipboard & watches**, enter a running process ID or the full path of an active `.crdownload` or `.part` file. Nova badges completion or failure and moves toward the pointer when collapsed. |

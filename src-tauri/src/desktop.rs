@@ -34,6 +34,7 @@ pub type Downloads = Mutex<Vec<std::path::PathBuf>>;
 pub struct Attention(pub AtomicBool);
 static VOICE_ENABLED: AtomicBool = AtomicBool::new(false);
 static VOICE_DOWN: AtomicBool = AtomicBool::new(false);
+static VOICE_KEY: AtomicBool = AtomicBool::new(false);
 static VOICE_HOOK: AtomicBool = AtomicBool::new(false);
 
 static VOICE_CONFIGURED: AtomicBool = AtomicBool::new(false);
@@ -48,14 +49,20 @@ pub fn configure_voice(settings: &crate::llm::Settings) {
     START.call_once(|| {
         std::thread::spawn(|| unsafe {
             let module = GetModuleHandleW(None).ok().map(Into::into);
-            let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(voice_mouse), module, 0) else {
+            let Ok(mouse) = SetWindowsHookExW(WH_MOUSE_LL, Some(voice_mouse), module, 0) else {
                 return;
             };
+            // The talk chord is swallowed as well, so holding it never also reaches the app
+            // being talked about. Missing this hook only costs the swallow, not the recording.
+            let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(voice_keys), module, 0).ok();
             VOICE_HOOK.store(true, Ordering::Release);
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {}
             VOICE_HOOK.store(false, Ordering::Release);
-            let _ = UnhookWindowsHookEx(hook);
+            let _ = UnhookWindowsHookEx(mouse);
+            if let Some(keys) = keys {
+                let _ = UnhookWindowsHookEx(keys);
+            }
         });
     });
 }
@@ -71,6 +78,28 @@ unsafe extern "system" fn voice_mouse(code: i32, event: WPARAM, data: LPARAM) ->
             return LRESULT(1);
         }
         if event.0 as u32 == WM_XBUTTONUP && VOICE_DOWN.swap(false, Ordering::AcqRel) {
+            return LRESULT(1);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, event, data) }
+}
+
+// Hold Ctrl+Alt+V while Nova is open to talk. Both edges are swallowed, but only the
+// release that follows a swallowed press, so a normal Ctrl+Alt+V elsewhere still lands.
+unsafe extern "system" fn voice_keys(code: i32, event: WPARAM, data: LPARAM) -> LRESULT {
+    if code < 0 || !VOICE_ENABLED.load(Ordering::Acquire) {
+        return unsafe { CallNextHookEx(None, code, event, data) };
+    }
+    let key = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
+    if key.vkCode == u32::from(VK_V.0) {
+        if matches!(event.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) && down(VK_CONTROL) && down(VK_MENU)
+        {
+            VOICE_KEY.store(true, Ordering::Release);
+            return LRESULT(1);
+        }
+        if matches!(event.0 as u32, WM_KEYUP | WM_SYSKEYUP)
+            && VOICE_KEY.swap(false, Ordering::AcqRel)
+        {
             return LRESULT(1);
         }
     }
@@ -516,13 +545,22 @@ fn run(window: WebviewWindow) {
         let visible = window.is_visible().unwrap_or(false);
         let voice_configured = VOICE_CONFIGURED.load(Ordering::Acquire);
         VOICE_ENABLED.store(visible && voice_configured, Ordering::Release);
+        if !visible {
+            // A button or key released while Nova was hidden never reaches either hook.
+            VOICE_DOWN.store(false, Ordering::Release);
+            VOICE_KEY.store(false, Ordering::Release);
+        }
+        let mouse_held = if VOICE_HOOK.load(Ordering::Acquire) {
+            VOICE_DOWN.load(Ordering::Acquire)
+        } else {
+            down(VK_XBUTTON2)
+        };
+        // Polling the chord as well keeps push-to-talk working when the keyboard hook could
+        // not be installed; the hook only adds the swallow.
+        let chord = down(VK_CONTROL) && down(VK_MENU) && down(VK_V);
         let recording = visible
             && voice_configured
-            && if VOICE_HOOK.load(Ordering::Acquire) {
-                VOICE_DOWN.load(Ordering::Acquire)
-            } else {
-                down(VK_XBUTTON2)
-            };
+            && (mouse_held || chord || VOICE_KEY.load(Ordering::Acquire));
         if voice != recording {
             voice = recording;
             let _ = window.emit("nova-voice", voice);

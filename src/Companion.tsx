@@ -3,6 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { recordVoice } from "./voice";
 import { MouseControls, type ScreenImage } from "./Screen";
+import { Markdown } from "./markdown";
 
 type Action = "ask" | "auto" | "explain" | "translate" | "grammar" | "summarize" | "reason";
 type Reply = { text: string; model: string; local: boolean };
@@ -182,6 +183,9 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
   const content = (
     <section className="companion" aria-label="Ask NovaStars" aria-busy={busy}>
       {palette}
+      {recording && <div className="recording-status" role="status">
+        <span className="recording-dot" aria-hidden="true" />Recording — release to send
+      </div>}
       <div className="screen-controls" aria-label="Screen tools">
         {!sharing && <button className="ghost" disabled={screenChanging || busy} onClick={() => {
           setScreenChanging(true);
@@ -236,17 +240,18 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
           onChange={(e) => { setContext(e.target.value); setName(""); }}
           placeholder="Paste text or drop a text file, image, or link." />
       </div>}
-      {context.trim() && <div className="quick-actions" aria-label="Local text actions">
+      {(!!context.trim() || !!image) && <div className="quick-actions" aria-label="Quick actions">
         {ACTIONS.map(([value, label]) => <button key={value} className="secondary" disabled={busy}
           onClick={() => void ask(value)}>{label}</button>)}
       </div>}
       <div className="companion-output" aria-live="polite" aria-atomic="true">
         {recording ? <p className="thinking-label">Listening…</p>
-          : busy ? partial ? <div className="reply-text">{partial}</div> : <p className="thinking-label">Nova is thinking…</p>
-          : reply ? <><div className="reply-text">{reply.text}</div>
+          : busy ? partial ? <Markdown className="reply-text" text={partial} /> : <p className="thinking-label">Nova is thinking…</p>
+          : reply ? <><Markdown className="reply-text" text={reply.text} />
             <div className="reply-source">{reply.local ? "Local" : "Cloud"} · {reply.model}</div></>
           : <p className="companion-hint">A little help, wherever you work.<br />
             <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd> to summon Nova.<br />
+            Hold <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>V</kbd> to talk.<br />
             Drop a text file onto Nova to add context.</p>}
       </div>
       {error && <div className="error" role="alert">{error}</div>}

@@ -330,45 +330,19 @@ pub async fn finish_snip(app: AppHandle, bounds: Option<Bounds>) -> Result<(), S
     };
     let attachment = tauri::async_runtime::spawn_blocking(move || -> Result<Attachment, String> {
         let frame = frame.crop(bounds)?;
-        if text_only {
-            let fallback = std::env::var("NOVA_PADDLE_OCR_URL").ok();
-            let prefer_mobile = std::env::var("NOVA_PADDLE_OCR_FIRST").as_deref() == Ok("1");
-            let (text, name) = if let Some(endpoint) = fallback.as_ref().filter(|_| prefer_mobile) {
-                (
-                    crate::perception::paddle_ocr(endpoint, &frame.image()?)?,
-                    "Snipped text · PaddleOCR",
-                )
+        // Snips hand the cropped pixels to the vision model instead of transcribing them with
+        // the OS OCR engine, so a text snip now needs a configured vision model and, in the
+        // Cloud tier, sends the crop to the configured provider.
+        Ok(Attachment {
+            name: if text_only {
+                "Snipped text"
             } else {
-                match (
-                    crate::desktop::ocr_bgra(&frame.pixels, frame.width, frame.height),
-                    fallback,
-                ) {
-                    (Ok(text), _) if !text.trim().is_empty() => {
-                        (text, "Snipped text · Windows OCR")
-                    }
-                    (_, Some(endpoint)) => (
-                        crate::perception::paddle_ocr(&endpoint, &frame.image()?)?,
-                        "Snipped text · PaddleOCR",
-                    ),
-                    (Ok(text), None) => (text, "Snipped text · Windows OCR"),
-                    (Err(error), None) => return Err(format!("Windows OCR failed: {error}")),
-                }
-            };
-            if text.trim().is_empty() {
-                return Err("No readable text in that region.".into());
+                "Screen snip"
             }
-            Ok(Attachment {
-                name: name.into(),
-                text,
-                image: None,
-            })
-        } else {
-            Ok(Attachment {
-                name: "Screen snip".into(),
-                text: String::new(),
-                image: Some(frame.image()?),
-            })
-        }
+            .into(),
+            text: String::new(),
+            image: Some(frame.image()?),
+        })
     })
     .await
     .map_err(|error| error.to_string())?;

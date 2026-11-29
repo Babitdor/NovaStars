@@ -494,10 +494,14 @@ fn persist_current(app: &AppHandle) {
 }
 
 fn current_settings(app: &AppHandle) -> llm::Settings {
-    settings_path(app)
+    let mut settings = settings_path(app)
         .map(read_or_default::<llm::Settings>)
         .unwrap_or_default()
-        .with_env()
+        .with_env();
+    // Blank whisper paths are filled from PATH and the usual install folders, so push-to-talk
+    // works on a machine where whisper.cpp was installed the normal way.
+    voice::resolve(&mut settings);
+    settings
 }
 
 fn update_task(app: &AppHandle, f: impl FnOnce(&mut TaskState)) -> Result<TaskState, String> {
@@ -646,7 +650,11 @@ fn save_settings(app: AppHandle, settings: llm::Settings) -> Result<(), String> 
     }
     write_atomic(settings_path(&app)?, &settings)?;
     #[cfg(windows)]
-    desktop::configure_voice(&settings.with_env());
+    {
+        let mut spoken = settings.with_env();
+        voice::resolve(&mut spoken);
+        desktop::configure_voice(&spoken);
+    }
     Ok(())
 }
 

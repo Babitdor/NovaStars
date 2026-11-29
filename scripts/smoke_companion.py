@@ -43,10 +43,19 @@ window.__TAURI_INTERNALS__ = {
     };
     if (cmd === 'ask_companion') {
       if (args.prompt === 'fail') throw 'Ollama unavailable';
+      if (args.prompt === 'markdown') {
+        callbacks.get(args.chunks.id)({ index: 0, message: '## Build status' });
+        await new Promise(resolve => setTimeout(resolve, 100));
+        return {text: ['## Build status', '**fixed** with `npm i`', '- one', '- two', '',
+          '1. first', '2. second', '', '> quoted', '',
+          '<b>raw</b> and [docs](https://example.org/x)', '', '```', 'let ok = true;', '```'].join(String.fromCharCode(10)),
+          local: true, model: 'llama3.2:3b'};
+      }
       callbacks.get(args.chunks.id)({ index: 0, message: "The build failed" });
       await new Promise(resolve => setTimeout(resolve, 350));
       return {text: 'The build failed because a dependency is missing.', local: args.action !== 'reason', model: args.action === 'reason' ? 'cloud-model' : 'llama3.2:3b'};
     }
+    if (cmd === 'transcribe_voice') return 'what is on screen';
     if (cmd === 'clipboard_history') return ['{"one":1}', 'second'];
     if (cmd === 'read_link') return {html: true, body: '<script>ignore()</script><main><p>Page text</p></main>'};
     if (cmd === 'decode_drop') return {name: args.name, text: atob(args.data)};
@@ -72,7 +81,11 @@ def main():
     errors = []
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(channel="msedge", headless=True)
+            browser = p.chromium.launch(
+                channel="msedge",
+                headless=True,
+                args=["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
+            )
             page = browser.new_page(viewport={"width": 360, "height": 560}, reduced_motion="reduce")
             page.on("pageerror", lambda error: (errors.append(str(error)), print(error)))
             page.add_init_script(MOCK)
@@ -102,6 +115,12 @@ def main():
             request = page.evaluate("calls.filter(c => c.cmd === 'ask_companion').at(-1).args")
             assert request["action"] == "explain"
             assert request["context"] == "error: dependency missing"
+            page.evaluate("fireNova('nova-attachment', {Ok: {name: 'Snipped text', text: '', image: {mime: 'image/png', data: 'AA=='}}})")
+            expect(page.locator(".context-image")).to_have_count(1)
+            expect(page.get_by_role("button", name="Explain", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Clear", exact=True).click()
+            expect(page.locator(".context-image")).to_have_count(0)
+            expect(page.get_by_role("button", name="Explain", exact=True)).to_have_count(0)
             page.get_by_label("Model routing").select_option("reason")
             expect(page.get_by_text("Cloud mode sends your question", exact=False)).to_be_visible()
             question.fill("fix the build")
@@ -124,6 +143,21 @@ def main():
             question.press("Escape")
             page.get_by_role("button", name="Open NovaStars").click()
             expect(page.get_by_text("The build failed because a dependency is missing.")).to_be_visible()
+            question.fill("markdown")
+            question.press("Enter")
+            answer = page.locator(".reply-text")
+            expect(answer.locator(".md-h")).to_have_text("Build status")
+            expect(answer.locator("strong")).to_have_text("fixed")
+            expect(answer.locator("code").first).to_have_text("npm i")
+            expect(answer.locator("ul li")).to_have_count(2)
+            expect(answer.locator("ol li")).to_have_count(2)
+            expect(answer.locator("blockquote")).to_have_text("quoted")
+            expect(answer.locator("pre code")).to_contain_text("let ok = true;")
+            assert answer.locator("b").count() == 0, "reply HTML must render as text"
+            expect(answer).to_contain_text("<b>raw</b>")
+            assert answer.locator("a").count() == 0, "links must not navigate the tray window"
+            expect(answer).to_contain_text("https://example.org/x")
+            assert answer.evaluate("el => el.scrollWidth <= el.clientWidth")
             page.get_by_role("button", name="Setup", exact=True).click()
             expect(page.get_by_label("Local Ollama model")).to_have_value("llama3.2:3b")
             page.get_by_role("button", name="Test Ollama").click()
@@ -192,6 +226,10 @@ def main():
             page.get_by_role("button", name="Approve click").click()
             expect(page.get_by_text("Action complete.", exact=False)).to_be_visible()
             assert page.evaluate("calls.find(call => call.cmd === 'perform_mouse').args.id === 5")
+            page.evaluate("fireNova('nova-voice', true)")
+            expect(page.locator(".recording-status")).to_be_visible()
+            page.evaluate("fireNova('nova-voice', false)")
+            expect(page.locator(".recording-status")).to_have_count(0)
             snip = browser.new_page(viewport={"width": 400, "height": 300})
             snip.add_init_script(MOCK + """
                 window.__TAURI_INTERNALS__.metadata = { currentWindow: { label: 'snip' } };
