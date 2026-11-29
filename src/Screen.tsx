@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { Icon, MousePointerClick } from "./icons";
 
 export type ScreenImage = { mime: string; data: string };
 export const imageSource = (image: ScreenImage) => `data:${image.mime};base64,${image.data}`;
@@ -122,7 +123,7 @@ export function MouseControls({ disabled }: { disabled: boolean }) {
       cancel();
     }
   }}>
-    <summary>Mouse control</summary>
+    <summary><Icon icon={MousePointerClick} />Mouse control</summary>
     <form onSubmit={(event) => { event.preventDefault(); void run("preview"); }}>
       <input className="task-input" aria-label="Mouse task" placeholder="What should Nova point to or click?"
         maxLength={2048} value={task} onChange={(event) => setTask(event.target.value)} disabled={waiting || Boolean(proposal)} required />

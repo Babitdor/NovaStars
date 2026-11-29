@@ -1,6 +1,7 @@
 export type Recording = { stop: () => Promise<string>; discard: () => void };
+type VoiceOptions = { onSilence?: () => void };
 
-export async function recordVoice(): Promise<Recording> {
+export async function recordVoice(options: VoiceOptions = {}): Promise<Recording> {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false });
   let audio: AudioContext | undefined;
   try {
@@ -14,13 +15,30 @@ export async function recordVoice(): Promise<Recording> {
     await audio.resume();
     const samples = new Int16Array(16000 * 30);
     let length = 0;
+    let closed = false;
+    let quietMs = 0;
+    let silenceNotified = false;
+    // Give the microphone a moment to settle after a tap, then a continuous pause ends a
+    // hands-free take. Push-to-talk never uses this callback.
+    const silenceReadyAt = performance.now() + 800;
     node.port.onmessage = ({ data }: MessageEvent<Float32Array>) => {
+      if (closed) return;
+      if (data.length > 0) {
+        const energy = data.reduce((sum, sample) => sum + sample * sample, 0);
+        const rms = Math.sqrt(energy / data.length);
+        const blockMs = data.length / (audio?.sampleRate ?? 16000) * 1000;
+        if (rms >= 0.012 || performance.now() < silenceReadyAt) quietMs = 0;
+        else quietMs += blockMs;
+        if (quietMs >= 1200 && !silenceNotified) {
+          silenceNotified = true;
+          options.onSilence?.();
+        }
+      }
       for (const sample of data) {
         if (length === samples.length) break;
         samples[length++] = Math.round(Math.min(1, Math.max(-1, sample)) * 32767);
       }
     };
-    let closed = false;
     const close = () => {
       if (closed) return;
       closed = true;

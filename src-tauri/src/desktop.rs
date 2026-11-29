@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use windows::Win32::Foundation::{
-    CloseHandle, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{
@@ -16,9 +16,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::{
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
@@ -239,7 +241,70 @@ pub(crate) fn control_at(point: POINT, expected: &NamedControl) -> bool {
     check() == Some(true)
 }
 
-fn selected(element: &IUIAutomationElement) -> Option<String> {
+#[derive(Clone, PartialEq, Eq, Serialize)]
+struct Selection {
+    text: String,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// One line of a text range arrives as four doubles (left, top, width, height).
+fn rect_from_parts(parts: &[f64]) -> Option<RECT> {
+    if parts.len() < 4 || !parts[..4].iter().all(|part| part.is_finite()) {
+        return None;
+    }
+    let rect = RECT {
+        left: parts[0] as i32,
+        top: parts[1] as i32,
+        right: (parts[0] + parts[2]) as i32,
+        bottom: (parts[1] + parts[3]) as i32,
+    };
+    usable(&rect).then_some(rect)
+}
+
+fn usable(rect: &RECT) -> bool {
+    rect.right > rect.left && rect.bottom > rect.top
+}
+
+/// The range hugs the selected glyphs, but several providers report an empty array for it, so
+/// the element's own rect (the whole field) is what still places the pill.
+fn preferred_rect(range: Option<RECT>, element: RECT) -> Option<RECT> {
+    range.filter(usable).or(usable(&element).then_some(element))
+}
+
+fn selection_rect(range: &IUIAutomationTextRange, element: &IUIAutomationElement) -> Option<RECT> {
+    unsafe {
+        let first = range
+            .GetBoundingRectangles()
+            .ok()
+            .filter(|bounds| !bounds.is_null())
+            .and_then(|bounds| {
+                let result = (|| {
+                    let low = SafeArrayGetLBound(bounds, 1).ok()?;
+                    if SafeArrayGetUBound(bounds, 1).ok()? - low < 3 {
+                        return None;
+                    }
+                    let mut parts = [0.0f64; 4];
+                    for (index, part) in parts.iter_mut().enumerate() {
+                        SafeArrayGetElement(
+                            bounds,
+                            &(low + index as i32),
+                            std::ptr::from_mut(part).cast(),
+                        )
+                        .ok()?;
+                    }
+                    rect_from_parts(&parts)
+                })();
+                let _ = SafeArrayDestroy(bounds);
+                result
+            });
+        preferred_rect(first, element.CurrentBoundingRectangle().ok()?)
+    }
+}
+
+fn selected(element: &IUIAutomationElement) -> Option<Selection> {
     unsafe {
         if element.CurrentIsPassword().ok()?.as_bool() {
             return None;
@@ -250,8 +315,19 @@ fn selected(element: &IUIAutomationElement) -> Option<String> {
         if ranges.Length().ok()? != 1 {
             return None;
         }
-        let text = ranges.GetElement(0).ok()?.GetText(4097).ok()?.to_string();
-        (!text.trim().is_empty() && text.len() <= 4096).then_some(text)
+        let range = ranges.GetElement(0).ok()?;
+        let text = range.GetText(4097).ok()?.to_string();
+        if text.trim().is_empty() || text.len() > 4096 {
+            return None;
+        }
+        let rect = selection_rect(&range, element)?;
+        Some(Selection {
+            text,
+            x: rect.left,
+            y: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        })
     }
 }
 
@@ -268,6 +344,30 @@ fn field_value(element: &IUIAutomationElement) -> Option<String> {
         let text = value.CurrentValue().ok()?.to_string();
         (text.len() <= 8192).then_some(text)
     }
+}
+
+fn document_text(element: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        if element.CurrentIsPassword().ok()?.as_bool() {
+            return None;
+        }
+        let pattern: IUIAutomationTextPattern =
+            element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+        let text = pattern.DocumentRange().ok()?.GetText(4096).ok()?.to_string();
+        (!text.trim().is_empty()).then(|| text.trim().to_string())
+    }
+}
+
+/// What a watch session reads: the focused field's value, else its document text, else the
+/// selection. Pixels are only fetched when this comes back empty.
+pub(crate) fn focused_text() -> Option<String> {
+    let _com = Com::init().ok()?;
+    let uia = automation().ok()?;
+    let element = unsafe { uia.GetFocusedElement() }.ok()?;
+    field_value(&element)
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| document_text(&element))
+        .or_else(|| selected(&element).map(|selection| selection.text))
 }
 
 fn inspect(automation: &IUIAutomation, point: POINT) -> Result<Attachment, String> {
@@ -315,6 +415,146 @@ pub(crate) fn ocr_bgra(bytes: &[u8], width: i32, height: i32) -> windows::core::
     )?;
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
     Ok(engine.RecognizeAsync(&bitmap)?.join()?.Text()?.to_string())
+}
+
+/// One recognized line with the rectangle it occupies, in the same pixel space as the capture
+/// it came from. This is what turns a `find: "Save"` mark into a place on the screen.
+pub(crate) struct OcrLineBox {
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+pub(crate) fn ocr_lines_bgra(
+    bytes: &[u8],
+    width: i32,
+    height: i32,
+) -> windows::core::Result<Vec<OcrLineBox>> {
+    let _com = Com::init()?;
+    let writer = DataWriter::new()?;
+    writer.WriteBytes(bytes)?;
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+        &writer.DetachBuffer()?,
+        BitmapPixelFormat::Bgra8,
+        width,
+        height,
+    )?;
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
+    let result = engine.RecognizeAsync(&bitmap)?.join()?;
+    let mut lines = Vec::new();
+    for line in result.Lines()? {
+        let text = line.Text()?.to_string();
+        let mut bounds: Option<RECT> = None;
+        for word in line.Words()? {
+            let rect = word.BoundingRect()?;
+            let (left, top) = (rect.X as i32, rect.Y as i32);
+            let (right, bottom) = ((rect.X + rect.Width) as i32, (rect.Y + rect.Height) as i32);
+            bounds = Some(match bounds {
+                None => RECT { left, top, right, bottom },
+                Some(b) => RECT {
+                    left: b.left.min(left),
+                    top: b.top.min(top),
+                    right: b.right.max(right),
+                    bottom: b.bottom.max(bottom),
+                },
+            });
+        }
+        if let Some(b) = bounds {
+            lines.push(OcrLineBox {
+                text,
+                x: b.left,
+                y: b.top,
+                w: (b.right - b.left).max(1),
+                h: (b.bottom - b.top).max(1),
+            });
+        }
+    }
+    Ok(lines)
+}
+
+/// What Nova grounds an answer in: the app and window in front, then the local time. Empty when
+/// Windows will not say — an elevated or title-less window is a fair reason to ground nothing,
+/// and every caller treats "" as "no grounding".
+pub fn live_state() -> String {
+    let mut parts = Vec::new();
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if !foreground.is_invalid() {
+            if let Some(app) = process_name(foreground) {
+                parts.push(app);
+            }
+            let mut title = [0u16; 512];
+            let length = GetWindowTextW(foreground, &mut title).max(0) as usize;
+            let title = String::from_utf16_lossy(&title[..length.min(title.len())]);
+            if !title.trim().is_empty() {
+                parts.push(title.trim().to_string());
+            }
+        }
+        parts.push(stamp(GetLocalTime()));
+    }
+    // A window title can be a page of its own; one short line is all a prompt needs.
+    parts.join(" · ").chars().take(200).collect()
+}
+
+/// The executable name behind a window. `None` for a protected or already-exiting process,
+/// which is exactly when Windows refuses to name it.
+fn process_name(window: HWND) -> Option<String> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut path = [0u16; 512];
+        let mut size = path.len() as u32;
+        let named = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(path.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = CloseHandle(process);
+        named.ok()?;
+        let path = String::from_utf16_lossy(&path[..(size as usize).min(path.len())]);
+        path.rsplit(['\\', '/']).next().map(str::to_string)
+    }
+}
+
+/// `Monday 9 March 2026, 14:05`. English and spelled out on purpose: the model reads it, and a
+/// locale-shaped date would mean different things on two machines.
+fn stamp(time: SYSTEMTIME) -> String {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let day = DAYS.get(time.wDayOfWeek as usize).copied().unwrap_or_default();
+    let month = MONTHS
+        .get((time.wMonth as usize).saturating_sub(1))
+        .copied()
+        .unwrap_or_default();
+    format!(
+        "{day} {} {month} {}, {:02}:{:02}",
+        time.wDay, time.wYear, time.wHour, time.wMinute
+    )
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -420,7 +660,7 @@ fn caret(automation: &IUIAutomation) -> Option<Caret> {
             position: (position.x, position.y),
             value,
             prefix,
-            selection: selected(&element),
+            selection: selected(&element).map(|selection| selection.text),
         })
     }
 }
@@ -446,6 +686,30 @@ fn type_text(text: &str) -> Result<(), String> {
         return Err("Windows rejected text insertion.".into());
     }
     Ok(())
+}
+
+/// Types into the app that was in front before Nova took focus. The click on the permission
+/// bubble moves focus to Nova, so the previous foreground window is brought back first and
+/// verified — typing into the wrong window is worse than not typing at all.
+pub(crate) fn type_into_previous(app: &AppHandle, text: &str) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
+    let saved = app.state::<crate::PreviousForeground>().0.load(Ordering::Acquire);
+    let target = HWND(saved as _);
+    if saved == 0 || !unsafe { IsWindow(Some(target)) }.as_bool() {
+        return Err("The app that was in front is gone, so nothing was typed.".into());
+    }
+    unsafe {
+        if GetForegroundWindow().0 != target.0 {
+            let _ = SetForegroundWindow(target);
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        if GetForegroundWindow().0 != target.0 {
+            return Err(
+                "Nova could not bring the other app back to the front, so nothing was typed.".into(),
+            );
+        }
+    }
+    type_text(text)
 }
 
 #[derive(Clone, Serialize)]
@@ -509,6 +773,7 @@ fn run(window: WebviewWindow) {
     let mut last_motion = Instant::now();
     let mut voice = false;
     let mut complete_down = false;
+    let mut escape_down = false;
     let mut ghost: Option<(Caret, String, Instant)> = None;
     let (suggestion_tx, suggestion_rx) = std::sync::mpsc::channel();
     let ghost_busy = AtomicBool::new(false);
@@ -679,8 +944,10 @@ fn run(window: WebviewWindow) {
                         Action::Complete,
                         prompt,
                         context,
+                        "",
                         None,
                         Some(&emit),
+                        &crate::agent::Hooks::none(),
                     )
                     .and_then(|reply| {
                         text.push_str(reply.text.trim_end());
@@ -712,7 +979,7 @@ fn run(window: WebviewWindow) {
             )
         {
             if last_selection.take().is_some() {
-                let _ = window.emit("nova-selection", Option::<String>::None);
+                let _ = window.emit("nova-selection", Option::<Selection>::None);
             }
             continue;
         }
@@ -729,10 +996,21 @@ fn run(window: WebviewWindow) {
         } else if !down(VK_MENU) {
             last_inspect = None;
         }
-        if down(VK_ESCAPE) && last_selection.is_some() {
-            dismissed_selection = last_selection.take();
-            let _ = window.emit("nova-selection", Option::<String>::None);
+        let escape = down(VK_ESCAPE);
+        if escape && !escape_down {
+            match last_selection.take() {
+                Some(selection) => {
+                    dismissed_selection = Some(selection);
+                    let _ = window.emit("nova-selection", Option::<Selection>::None);
+                }
+                // The answer bubble lives in the same window, which is never focusable, so Esc has
+                // to be noticed here and forwarded or it only reaches the app behind Nova.
+                None => {
+                    let _ = window.emit("nova-dismiss", ());
+                }
+            }
         }
+        escape_down = escape;
         if !down(VK_LBUTTON)
             && now.duration_since(last_selection_check) >= Duration::from_millis(300)
         {
@@ -894,4 +1172,256 @@ pub fn watch_download(app: AppHandle, temporary: String) -> Result<(), String> {
         );
     });
     Ok(())
+}
+
+/// Markdown read aloud is noise, so the punctuation the renderer would have eaten goes, and the
+/// sentence stays short enough to listen to.
+pub(crate) fn speech_text(text: &str) -> String {
+    let plain: String = text
+        .replace("```", " ")
+        .chars()
+        .filter(|character| !matches!(character, '*' | '`' | '#' | '>'))
+        .collect();
+    let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut spoken: String = plain.chars().take(400).collect();
+    if plain.chars().count() > 400 {
+        spoken.push('…');
+    }
+    spoken
+}
+
+// SPF_ASYNC | SPF_PURGEBEFORESPEAK. Async is what lets the next reply interrupt the current one.
+const SPEECH_FLAGS: u32 = 1 | 2;
+/// {96749377-3391-11D2-9EE3-00C04F797396} is SpVoice. The crate ships the interface, not the coclass.
+const CLSID_SP_VOICE: u128 = 0x96749377_3391_11d2_9ee3_00c04f797396;
+
+/// SAPI's queue belongs to a single voice instance, so a fresh instance per reply would talk over
+/// the previous one instead of cutting it off. One lazy thread owns the voice and purges before
+/// each sentence.
+/// Only success is cached: a voice that was unavailable once (none installed yet, a transient COM
+/// error) has to be retried, not remembered as broken for the rest of the session.
+static SPEAKER: std::sync::OnceLock<std::sync::mpsc::Sender<String>> = std::sync::OnceLock::new();
+
+/// Opt-in text to speech. A failure only ever costs the audio, never the reply.
+pub(crate) fn speak(text: &str) -> Result<(), String> {
+    let spoken = speech_text(text);
+    if spoken.trim().is_empty() {
+        return Ok(());
+    }
+    if let Some(queue) = SPEAKER.get() {
+        if queue.send(spoken.clone()).is_ok() {
+            return Ok(());
+        }
+    }
+    let started = start_speaker()?;
+    started
+        .send(spoken)
+        .map_err(|_| "The speech voice stopped.".to_string())?;
+    let _ = SPEAKER.set(started);
+    Ok(())
+}
+
+fn start_speaker() -> Result<std::sync::mpsc::Sender<String>, String> {
+    let (ready, started) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (sender, queue) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let _com = match Com::init() {
+            Ok(com) => com,
+            Err(error) => {
+                let _ = ready.send(Err(error.to_string()));
+                return;
+            }
+        };
+        let voice = unsafe {
+            CoCreateInstance(
+                &windows::core::GUID::from_u128(CLSID_SP_VOICE),
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+        };
+        let voice: windows::Win32::Media::Speech::ISpVoice = match voice {
+            Ok(voice) => voice,
+            Err(error) => {
+                let _ = ready.send(Err(format!(
+                    "The Windows speech voice is unavailable: {error}"
+                )));
+                return;
+            }
+        };
+        let _ = ready.send(Ok(()));
+        for sentence in queue {
+            if sentence.is_empty() {
+                // Purge: cancel everything the voice is saying or has queued.
+                let _ = unsafe { voice.Speak(windows::core::PCWSTR::null(), 1 | 2, None) };
+                continue;
+            }
+            let wide: Vec<u16> = sentence.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAPI copies the text for an async queue entry, so the buffer can go afterwards.
+            let _ = unsafe { voice.Speak(windows::core::PCWSTR(wide.as_ptr()), SPEECH_FLAGS, None) };
+        }
+    });
+    started
+        .recv()
+        .map_err(|_| "The speech thread stopped.".to_string())??;
+    Ok(sender)
+}
+
+/// Purges whatever the Windows voice has queued. The sentinel is an empty string, which the
+/// voice thread turns into a purge-only SAPI call: interrupt-on-listen needs the voice silent
+/// the moment the microphone opens, not after it finishes the sentence it is on.
+pub(crate) fn speak_cancel() {
+    if let Some(queue) = SPEAKER.get() {
+        let _ = queue.send(String::new());
+    }
+}
+
+fn encode_query(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// A local shell action: nothing leaves the machine except the browser's own request.
+/// The bubble's Replace. Nova's window is never focusable, so the source app still owns the caret
+/// and the selection — which is what makes this land in the right place, and also why the live
+/// selection is re-read first: if the user moved on, typing would land in a different app.
+#[tauri::command]
+pub async fn replace_selection(expected: String, text: String) -> Result<(), String> {
+    if text.len() > companion::MAX_CONTEXT {
+        return Err("That answer is too long to type out.".into());
+    }
+    if expected.trim().is_empty() {
+        return Err("There is no selected text to replace.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _com = Com::init().map_err(|error| error.to_string())?;
+        let uia = automation().map_err(|error| error.to_string())?;
+        let live = unsafe { uia.GetFocusedElement() }
+            .ok()
+            .and_then(|element| selected(&element));
+        if !still_selected(&expected, live.as_ref().map(|selection| selection.text.as_str())) {
+            return Err("The selection changed, so Nova did not type. Copy the answer instead.".into());
+        }
+        type_text(&text)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Only type over the text the answer was written for; anything else means the user moved on.
+fn still_selected(expected: &str, live: Option<&str>) -> bool {
+    let expected = expected.trim();
+    !expected.is_empty() && live.is_some_and(|live| live.trim() == expected)
+}
+
+#[tauri::command]
+pub fn search_text(text: String) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 4096 {
+        return Err("Select some text to search for.".into());
+    }
+    let url: Vec<u16> = format!("https://duckduckgo.com/?q={}", encode_query(text))
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            windows::core::PCWSTR(url.as_ptr()),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as usize <= 32 {
+        return Err("Windows couldn't open the browser.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stamp_reads_as_english_and_keeps_leading_zeros() {
+        let monday = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 3,
+            wDayOfWeek: 1,
+            wDay: 9,
+            wHour: 14,
+            wMinute: 5,
+            ..Default::default()
+        };
+        assert_eq!(stamp(monday), "Monday 9 March 2026, 14:05");
+        assert_eq!(
+            stamp(SYSTEMTIME {
+                wYear: 2026,
+                wMonth: 12,
+                wDayOfWeek: 4,
+                wDay: 31,
+                wHour: 0,
+                wMinute: 0,
+                ..Default::default()
+            }),
+            "Thursday 31 December 2026, 00:00"
+        );
+    }
+
+    #[test]
+    fn selection_rect_prefers_the_range_then_falls_back_to_the_element() {
+        let element = RECT {
+            left: 10,
+            top: 20,
+            right: 110,
+            bottom: 40,
+        };
+        let range = rect_from_parts(&[30.0, 22.0, 60.0, 16.0]).unwrap();
+        assert_eq!((range.left, range.right, range.bottom), (30, 90, 38));
+        assert_eq!(preferred_rect(Some(range), element), Some(range));
+        // Providers that report no rectangles at all still place the pill on the field.
+        assert_eq!(preferred_rect(None, element), Some(element));
+        assert_eq!(preferred_rect(Some(RECT::default()), element), Some(element));
+        assert_eq!(preferred_rect(None, RECT::default()), None);
+        assert!(rect_from_parts(&[f64::NAN, 0.0, 10.0, 10.0]).is_none());
+        assert!(rect_from_parts(&[5.0, 5.0, 0.0, 10.0]).is_none());
+    }
+
+    #[test]
+    fn replace_refuses_when_the_selection_moved_on() {
+        assert!(still_selected("const total = 1;", Some("const total = 1;")));
+        assert!(still_selected("  padded  ", Some("padded")));
+        assert!(!still_selected("const total = 1;", Some("something else")));
+        assert!(!still_selected("const total = 1;", None));
+        assert!(!still_selected("", Some("")));
+    }
+
+    #[test]
+    fn spoken_replies_drop_markdown_and_stay_short() {
+        assert_eq!(speech_text("**fixed** with `npm i`"), "fixed with npm i");
+        assert_eq!(speech_text("## Build\n\n> quoted   text"), "Build quoted text");
+        assert_eq!(speech_text("```\nlet ok = true;\n```"), "let ok = true;");
+        let long = speech_text(&"word ".repeat(200));
+        assert_eq!(long.chars().count(), 401);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn search_queries_are_percent_encoded() {
+        assert_eq!(encode_query("a b"), "a%20b");
+        assert_eq!(encode_query("x&y=z"), "x%26y%3Dz");
+        assert_eq!(encode_query("café"), "caf%C3%A9");
+        assert_eq!(encode_query("-._~"), "-._~");
+        let long = "word ".repeat(400);
+        assert!(encode_query(&long).len() < 3 * long.len());
+    }
 }

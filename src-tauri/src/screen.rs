@@ -1,9 +1,11 @@
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
@@ -77,15 +79,15 @@ pub fn capture_bgra(
     }
 }
 
-struct Frame {
-    region: RECT,
-    width: i32,
-    height: i32,
-    pixels: Vec<u8>,
+pub(crate) struct Frame {
+    pub(crate) region: RECT,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) pixels: Vec<u8>,
 }
 
 impl Frame {
-    fn capture(region: RECT, max_edge: i32) -> Result<Self, String> {
+    pub(crate) fn capture(region: RECT, max_edge: i32) -> Result<Self, String> {
         let (width, height) = (region.right - region.left, region.bottom - region.top);
         if width < 1 || height < 1 {
             return Err("No screen is available to capture.".into());
@@ -103,7 +105,7 @@ impl Frame {
         })
     }
 
-    fn image(&self) -> Result<Image, String> {
+    pub(crate) fn image(&self) -> Result<Image, String> {
         use image::ImageEncoder;
         let rgb: Vec<_> = self
             .pixels
@@ -190,7 +192,7 @@ fn scale(at: u32, length: i32) -> i32 {
     (i64::from(at) * i64::from(length) / 10000) as i32
 }
 
-fn desktop_point(region: RECT, x: u32, y: u32) -> POINT {
+pub(crate) fn desktop_point(region: RECT, x: u32, y: u32) -> POINT {
     POINT {
         x: region.left + scale(x, region.right - region.left - 1),
         y: region.top + scale(y, region.bottom - region.top - 1),
@@ -203,17 +205,113 @@ pub struct Bounds {
     y: (u32, u32),
 }
 
+pub struct WatchSession {
+    stop: AtomicBool,
+    requests: AtomicU32,
+}
+
 #[derive(Default)]
 pub struct CaptureState {
     snip: Option<(Frame, bool)>,
+    /// The running watch session, if any. Starting is always explicit and stopping always wins.
+    watch: Option<Arc<WatchSession>>,
+    /// Set by the Ctrl+Alt+S chord, so the crop answers itself instead of waiting for a click.
+    snip_auto: bool,
     shared: Option<RECT>,
     pub(crate) shared_window: Option<windows::Graphics::Capture::GraphicsCaptureItem>,
     proposal: Option<Pending>,
     sequence: u64,
+    /// The region the agent's last `screenshot` call captured: pixel marks on `draw` resolve
+    /// against it, exactly like the reference design's screenshot→draw pairing.
+    last_shot: Option<(RECT, Instant)>,
 }
 pub type ScreenState = Mutex<CaptureState>;
 
-fn monitor_under_cursor() -> Result<RECT, String> {
+/// Every connected monitor's full rectangle, in desktop coordinates. This is what the drawing
+/// overlays are built from — one transparent window per monitor, matched to its rect.
+pub(crate) fn monitors() -> Vec<RECT> {
+    let mut monitors: Vec<RECT> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(monitor_enum_proc),
+            windows::Win32::Foundation::LPARAM(&mut monitors as *mut Vec<RECT> as isize),
+        );
+    }
+    monitors.sort_by_key(|rect| (rect.left, rect.top));
+    monitors
+}
+
+unsafe extern "system" fn monitor_enum_proc(
+    _: HMONITOR,
+    _: HDC,
+    rect: *mut RECT,
+    data: windows::Win32::Foundation::LPARAM,
+) -> BOOL {
+    let monitors = &mut *(data.0 as *mut Vec<RECT>);
+    monitors.push(*rect);
+    true.into()
+}
+
+/// A verified click at a 0–10000 position inside `region`: the click is the approval, so the
+/// target is re-derived, re-checked against Nova's own windows and the modifiers, and the cursor
+/// position is confirmed between the move and the press — the same guarantees the preview flow
+/// gets from its stored `Pending`, compressed into the instant after the user says go.
+pub(crate) fn click_confirmed(app: &AppHandle, region: RECT, x: u32, y: u32) -> Result<(), String> {
+    if x > 10000 || y > 10000 {
+        return Err("The click position was outside the screen.".into());
+    }
+    let point = desktop_point(region, x, y);
+    target_window(app, point)?;
+    if [
+        VK_ESCAPE, VK_CONTROL, VK_MENU, VK_SHIFT, VK_LBUTTON, VK_RBUTTON,
+    ]
+    .into_iter()
+    .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+    {
+        return Err("The click was canceled.".into());
+    }
+    unsafe { SetCursorPos(point.x, point.y) }.map_err(|error| error.to_string())?;
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) }.map_err(|error| error.to_string())?;
+    if cursor != point {
+        return Err("The pointer did not reach the target.".into());
+    }
+    let inputs = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|dw_flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: dw_flags,
+                ..Default::default()
+            },
+        },
+    });
+    if unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } != 2 {
+        return Err("Windows rejected the click.".into());
+    }
+    Ok(())
+}
+
+/// Remembers where the agent's screenshot came from, so `draw` marks resolve the way the model
+/// saw the screen. Five minutes old means the picture is gone; the model re-shoots.
+pub(crate) fn remember_shot(app: &AppHandle, region: RECT) {
+    if let Ok(mut state) = app.state::<ScreenState>().lock() {
+        state.last_shot = Some((region, Instant::now()));
+    }
+}
+
+pub(crate) fn last_shot_region(app: &AppHandle) -> Option<RECT> {
+    app.state::<ScreenState>()
+        .lock()
+        .ok()?
+        .last_shot
+        .as_ref()
+        .filter(|(_, at)| at.elapsed() < Duration::from_secs(300))
+        .map(|(region, _)| *region)
+}
+
+pub(crate) fn monitor_under_cursor() -> Result<RECT, String> {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.map_err(|error| error.to_string())?;
     Ok(crate::follow::work_area(point, false).rcMonitor)
@@ -223,6 +321,32 @@ pub fn exclude(window: &WebviewWindow) {
     if let Ok(hwnd) = window.hwnd() {
         let _ = unsafe { SetWindowDisplayAffinity(HWND(hwnd.0), WDA_EXCLUDEFROMCAPTURE) };
     }
+}
+
+/// Copy whatever is readable on the display under the pointer. OCR runs here and only the
+/// clipboard changes: no model, no upload, no settings. The answer is a character count rather
+/// than the text, so a misread line is obvious instead of pasted.
+#[tauri::command]
+pub fn copy_screen_text() -> Result<String, String> {
+    let region = monitor_under_cursor()?;
+    let width = (region.right - region.left).max(1);
+    let height = (region.bottom - region.top).max(1);
+    // A 4K frame costs seconds in OCR and reads no better, so cap the long edge.
+    let scale = (2200.0 / f64::from(width)).min(1.0);
+    let out_width = ((f64::from(width) * scale) as i32).max(1);
+    let out_height = ((f64::from(height) * scale) as i32).max(1);
+    let pixels = capture_bgra(region.left, region.top, width, height, out_width, out_height)
+        .map_err(|error| format!("Screen capture failed: {error}"))?;
+    let text = crate::desktop::ocr_bgra(&pixels, out_width, out_height)
+        .map_err(|error| format!("Screen OCR failed: {error}"))?
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return Err("Nothing readable on this screen.".into());
+    }
+    let count = text.chars().count().to_string();
+    crate::desktop::clipboard_copy(text, "plain".into(), String::new())?;
+    Ok(count)
 }
 
 #[tauri::command]
@@ -280,12 +404,223 @@ pub async fn capture_screen(app: AppHandle) -> Result<Attachment, String> {
     .map_err(|error| error.to_string())?
 }
 
+const WATCH_TICK: Duration = Duration::from_secs(2);
+const WATCH_GAP: Duration = Duration::from_secs(5);
+const WATCH_MAX_REQUESTS: u32 = 20;
+const WATCH_IDLE: Duration = Duration::from_secs(600);
+const WATCH_PROMPT: &str = "Note in one short sentence what changed on screen and what it means.";
+
+#[derive(Clone, Serialize)]
+struct Watching {
+    state: &'static str,
+    requests: u32,
+}
+
+/// A watch session is the only place Nova looks at the screen again and again, so the budget is
+/// enforced here instead of in the panel: a settled change, five seconds between questions,
+/// twenty questions per session, and a stop after ten quiet minutes.
+#[derive(Default)]
+struct WatchGate {
+    last: Option<u64>,
+    asked: Option<u64>,
+    requests: u32,
+    last_request: Option<Instant>,
+    started: Option<Instant>,
+}
+
+impl WatchGate {
+    fn begin(&mut self, at: Instant) {
+        self.started = Some(at);
+    }
+
+    fn due(&mut self, hash: u64, now: Instant) -> bool {
+        let settled = self.last == Some(hash);
+        self.last = Some(hash);
+        match self.asked {
+            // The first picture is the baseline, not a note.
+            None => {
+                self.asked = Some(hash);
+                return false;
+            }
+            Some(asked) if asked == hash || !settled => return false,
+            Some(_) => {}
+        }
+        if self.requests >= WATCH_MAX_REQUESTS {
+            return false;
+        }
+        if self
+            .last_request
+            .is_some_and(|last| now.duration_since(last) < WATCH_GAP)
+        {
+            return false;
+        }
+        self.requests += 1;
+        self.last_request = Some(now);
+        self.asked = Some(hash);
+        true
+    }
+
+    fn idle(&self, now: Instant) -> bool {
+        let since = self.last_request.or(self.started).unwrap_or(now);
+        now.duration_since(since) > WATCH_IDLE
+    }
+}
+
+fn signature(region: RECT) -> Result<u64, String> {
+    let (width, height) = (region.right - region.left, region.bottom - region.top);
+    if width < 1 || height < 1 {
+        return Err("That display is gone. Stop watching and share it again.".into());
+    }
+    let pixels = capture_bgra(region.left, region.top, width, height, 32, 32)
+        .map_err(|error| format!("Couldn't look at the screen: {error}"))?;
+    Ok(signature_hash(&pixels))
+}
+
+/// Coarse on purpose: a 32x32 average quantised to 16 levels ignores a blinking caret but still
+/// moves when text appears.
+/// shortcut: a change confined to one grid cell can be missed, upgrade to per-cell diffing if a
+/// session ever reports too few notes.
+fn signature_hash(pixels: &[u8]) -> u64 {
+    pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, pixel| {
+            let luma =
+                (u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])) / 3 / 16;
+            (hash ^ u64::from(luma)).wrapping_mul(0x100_0000_01b3)
+        })
+}
+
+fn watch_event(app: &AppHandle, requests: u32, state: &'static str) {
+    let _ = app.emit_to(
+        "main",
+        "nova-watch",
+        Watching {
+            state,
+            requests,
+        },
+    );
+}
+
+#[tauri::command]
+pub fn watch_screen(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let state = app.state::<ScreenState>();
+    let (region, session) = {
+        let mut state = state.lock().map_err(|error| error.to_string())?;
+        if let Some(previous) = state.watch.take() {
+            previous.stop.store(true, Ordering::Release);
+            if !enabled {
+                let requests = previous.requests.load(Ordering::Acquire);
+                drop(state);
+                watch_event(&app, requests, "stopped");
+                return Ok(());
+            }
+        }
+        // Never starts on its own: the region is the one the user picked while sharing.
+        let region = state
+            .shared
+            .ok_or("Share this display before starting a watch session.")?;
+        let session = Arc::new(WatchSession {
+            stop: AtomicBool::new(false),
+            requests: AtomicU32::new(0),
+        });
+        state.watch = Some(session.clone());
+        (region, session)
+    };
+    watch_event(&app, 0, "watching");
+    std::thread::spawn(move || watch_loop(app, region, session));
+    Ok(())
+}
+
+fn watch_loop(app: AppHandle, region: RECT, session: Arc<WatchSession>) {
+    let mut gate = WatchGate::default();
+    gate.begin(Instant::now());
+    loop {
+        std::thread::sleep(WATCH_TICK);
+        let stopped = session.stop.load(Ordering::Acquire)
+            || gate.requests >= WATCH_MAX_REQUESTS
+            || gate.idle(Instant::now())
+            || app
+                .get_webview_window("main")
+                .is_none_or(|window| !window.is_visible().unwrap_or(false));
+        if stopped {
+            break;
+        }
+        let now = Instant::now();
+        let hash = match signature(region) {
+            Ok(hash) => hash,
+            Err(error) => {
+                let _ = app.emit_to("main", "nova-desktop-error", error);
+                break;
+            }
+        };
+        if !gate.due(hash, now) {
+            continue;
+        }
+        session.requests.store(gate.requests, Ordering::Release);
+        watch_event(&app, gate.requests, "watching");
+        let context = crate::desktop::focused_text().unwrap_or_default();
+        let settings = crate::current_settings(&app);
+        // Text first; pixels only when the focused window has nothing readable in it.
+        let image = if context.trim().is_empty() {
+            Frame::capture(region, 1100)
+                .ok()
+                .and_then(|frame| frame.image().ok())
+        } else {
+            None
+        };
+        match crate::companion::answer_with(
+            &settings,
+            crate::companion::Action::Ask,
+            WATCH_PROMPT,
+            &context,
+            "",
+            image,
+            None,
+            &crate::agent::Hooks::none(),
+        ) {
+            Ok(reply) => {
+                let _ = app.emit_to("main", "nova-watch-note", reply.text);
+            }
+            Err(error) => {
+                let _ = app.emit_to("main", "nova-desktop-error", error);
+                break;
+            }
+        }
+    }
+    session.stop.store(true, Ordering::Release);
+    let requests = session.requests.load(Ordering::Acquire);
+    watch_event(&app, requests, "stopped");
+    if let Ok(mut state) = app.state::<ScreenState>().lock() {
+        if state
+            .watch
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            state.watch = None;
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn begin_snip(app: AppHandle, text_only: bool) -> Result<(), String> {
-    let region = monitor_under_cursor()?;
-    let frame = tauri::async_runtime::spawn_blocking(move || Frame::capture(region, 2560))
+    tauri::async_runtime::spawn_blocking(move || begin_snip_now(&app, text_only, false))
         .await
-        .map_err(|error| error.to_string())??;
+        .map_err(|error| error.to_string())?
+}
+
+/// The snip started by the Ctrl+Alt+S chord. It runs off the follow thread and answers itself,
+/// so neither the panel nor a click is needed to get the crop explained.
+pub fn snip_hotkey(app: &AppHandle) {
+    if let Err(error) = begin_snip_now(app, false, true) {
+        let _ = app.emit("nova-desktop-error", error);
+    }
+}
+
+fn begin_snip_now(app: &AppHandle, text_only: bool, auto: bool) -> Result<(), String> {
+    let region = monitor_under_cursor()?;
+    let frame = Frame::capture(region, 2560)?;
     let overlay = app
         .get_webview_window("snip")
         .ok_or("The snipping window is unavailable.")?;
@@ -299,10 +634,12 @@ pub async fn begin_snip(app: AppHandle, text_only: bool) -> Result<(), String> {
         ))
         .map_err(|error| error.to_string())?;
     let image = frame.image()?;
-    app.state::<ScreenState>()
-        .lock()
-        .map_err(|error| error.to_string())?
-        .snip = Some((frame, text_only));
+    {
+        let state = app.state::<ScreenState>();
+        let mut state = state.lock().map_err(|error| error.to_string())?;
+        state.snip = Some((frame, text_only));
+        state.snip_auto = auto;
+    }
     overlay.show().map_err(|error| error.to_string())?;
     overlay.set_focus().map_err(|error| error.to_string())?;
     overlay
@@ -313,12 +650,13 @@ pub async fn begin_snip(app: AppHandle, text_only: bool) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn finish_snip(app: AppHandle, bounds: Option<Bounds>) -> Result<(), String> {
-    let capture = app
-        .state::<ScreenState>()
-        .lock()
-        .map_err(|error| error.to_string())?
-        .snip
-        .take();
+    let (capture, auto) = {
+        let state = app.state::<ScreenState>();
+        let mut state = state.lock().map_err(|error| error.to_string())?;
+        // Both are taken here, so a cancelled auto snip can never leave the panel primed to
+        // answer the next panel snip by itself.
+        (state.snip.take(), std::mem::take(&mut state.snip_auto))
+    };
     if let Some(overlay) = app.get_webview_window("snip") {
         let _ = overlay.hide();
     }
@@ -346,7 +684,10 @@ pub async fn finish_snip(app: AppHandle, bounds: Option<Bounds>) -> Result<(), S
     })
     .await
     .map_err(|error| error.to_string())?;
-    app.emit_to("main", "nova-attachment", attachment)
+    // Two events, not one with a flag: the panel answers a crop it was told to answer, and a
+    // panel snip keeps its attach-and-wait behaviour without any state to go stale.
+    let event = if auto { "nova-snip" } else { "nova-attachment" };
+    app.emit_to("main", event, attachment)
         .map_err(|error| error.to_string())
 }
 
@@ -645,6 +986,94 @@ mod tests {
                 .contains(&expected.to_ascii_lowercase()));
         }
     }
+    #[test]
+    fn a_static_screen_never_reaches_the_model() {
+        let mut gate = WatchGate::default();
+        let start = Instant::now();
+        gate.begin(start);
+        let mut now = start;
+        for _ in 0..30 {
+            now += WATCH_TICK;
+            assert!(!gate.due(42, now));
+        }
+        assert_eq!(gate.requests, 0);
+    }
+
+    #[test]
+    fn a_change_is_answered_once_it_has_settled() {
+        let mut gate = WatchGate::default();
+        let start = Instant::now();
+        gate.begin(start);
+        assert!(!gate.due(1, start + WATCH_TICK));
+        // Still mid-change: one tick is not a settled picture.
+        assert!(!gate.due(2, start + 2 * WATCH_TICK));
+        assert!(gate.due(2, start + 3 * WATCH_TICK));
+        // The same picture is never asked about twice.
+        assert!(!gate.due(2, start + 4 * WATCH_TICK));
+        assert_eq!(gate.requests, 1);
+    }
+
+    #[test]
+    fn changes_are_throttled_to_one_question_per_five_seconds() {
+        let mut gate = WatchGate::default();
+        let start = Instant::now();
+        gate.begin(start);
+        assert!(!gate.due(1, start));
+        assert!(!gate.due(2, start + WATCH_TICK));
+        assert!(gate.due(2, start + 2 * WATCH_TICK));
+        // A second settled change inside the five second gap waits, then goes through.
+        assert!(!gate.due(3, start + 3 * WATCH_TICK));
+        // Settled again four seconds after the first question: still inside the gap.
+        assert!(!gate.due(3, start + 4 * WATCH_TICK));
+        assert!(gate.due(3, start + 6 * WATCH_TICK));
+        assert_eq!(gate.requests, 2);
+    }
+
+    #[test]
+    fn a_session_stops_after_twenty_questions_or_ten_idle_minutes() {
+        let mut gate = WatchGate::default();
+        let start = Instant::now();
+        gate.begin(start);
+        let mut now = start;
+        // Each picture holds for two ticks, so it settles and would be asked about.
+        for hash in 0..40u64 {
+            for _ in 0..2 {
+                now += WATCH_TICK;
+                let _ = gate.due(hash, now);
+            }
+        }
+        assert_eq!(gate.requests, WATCH_MAX_REQUESTS);
+        // 80 ticks elapsed, so the last question was well inside the idle window.
+        assert!(!gate.idle(start + 80 * WATCH_TICK));
+        assert!(gate.idle(start + 81 * WATCH_TICK + WATCH_IDLE));
+    }
+
+    #[test]
+    fn signatures_track_pixels_not_timestamps() {
+        let dark = vec![0u8; 32 * 32 * 4];
+        let light = vec![255u8; 32 * 32 * 4];
+        assert_eq!(signature_hash(&dark), signature_hash(&dark.clone()));
+        assert_ne!(signature_hash(&dark), signature_hash(&light));
+    }
+
+    #[test]
+    fn watch_requests_stay_on_the_loopback_model() {
+        let mut settings = crate::llm::Settings {
+            local_base_url: "http://127.0.0.1:11434".into(),
+            local_model: "qwen3.5:0.8b".into(),
+            cloud_base_url: "https://api.example.com/v1".into(),
+            cloud_model: "gpt-4o-mini".into(),
+            ..crate::llm::Settings::default()
+        };
+        let routed = crate::companion::route(&settings, crate::companion::Action::Ask).unwrap();
+        assert_eq!(routed.base_url, "http://127.0.0.1:11434");
+        settings.local_base_url = "https://api.example.com/v1".into();
+        assert!(
+            crate::companion::route(&settings, crate::companion::Action::Ask).is_err(),
+            "a watch session must never reach a remote endpoint"
+        );
+    }
+
     #[test]
     fn explicit_control_names_preserve_accessible_labels() {
         let (action, name) = named_request("Click \"Save As\".").unwrap();

@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 pub const MAX_STEPS: usize = 7;
 pub const MIN_STEPS_HINT: usize = 3;
 
+/// User-defined quick actions share one row with the four built-in ones: past this many, the
+/// row stops being scannable and the settings list outgrows the panel.
+pub const MAX_ACTIONS: usize = 8;
+pub const MAX_ACTION_LABEL: usize = 24;
+pub const MAX_ACTION_PROMPT: usize = 500;
+
 /// Models like to wrap JSON in code fences; this is the fence character
 /// expressed as an escape so the source stays free of literal fences.
 const FENCE: char = '\u{60}';
@@ -21,6 +27,37 @@ pub enum Provider {
     Ollama,
 }
 
+/// Read-aloud engine. `System` is the Windows voice and needs nothing installed; `Local` is the
+/// Kokoro model; `Cloud` is an HTTP voice service.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceEngine {
+    #[default]
+    System,
+    Local,
+    Cloud,
+}
+
+/// Which service voices a cloud reply. All three answer the same two request shapes, so a user
+/// who already pays for one of them needs no second account.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceCloud {
+    #[default]
+    Openai,
+    Gemini,
+    Openrouter,
+}
+
+/// One quick action the user wrote: a chip label and the instruction sent when it is clicked.
+/// It rides the ordinary `ask` path, so a custom action needs no routing of its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomAction {
+    pub label: String,
+    pub prompt: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -36,6 +73,37 @@ pub struct Settings {
     pub cloud_api_key: String,
     pub whisper_cli: String,
     pub whisper_model: String,
+    /// Opt-in: read each reply aloud with the Windows speech voice. Defaulted so an existing
+    /// settings.json without the field still loads.
+    #[serde(default)]
+    pub speak_replies: bool,
+    /// Read-aloud engine and, for the cloud one, its provider. A blank name, model or key means
+    /// "the provider's default voice/model" and "the key already saved above".
+    pub voice_engine: VoiceEngine,
+    pub voice_cloud: VoiceCloud,
+    pub voice_name: String,
+    pub voice_cloud_model: String,
+    pub voice_api_key: String,
+    /// Local Kokoro engine. Both paths are blank until `download_kokoro` runs; a blank model
+    /// path is what `VoiceEngine::Local` treats as "not installed". `voice_local_name` is a
+    /// voice file stem under `kokoro_voices_dir` (e.g. `af_heart`).
+    pub kokoro_model: String,
+    pub kokoro_voices_dir: String,
+    pub voice_local_name: String,
+    /// Quick actions the user wrote, in chip order.
+    pub custom_actions: Vec<CustomAction>,
+    /// Send the app in front and the local time with every request. On by default, because an
+    /// answer that knows what you are looking at is the point; the panel says so on screen and
+    /// the switch also gates the command, so nothing is shown that a request would not send.
+    pub grounding: bool,
+    /// Second brain: the notes folder the agent may read (and, with actions on, write). Blank
+    /// disables the file tools and keeps every reply on the plain single-shot path.
+    pub second_brain: String,
+    /// Whether the agent may edit notes and run commands at all. Off by default: reads are
+    /// always safe, actions are opt-in, and risky steps ask before they run either way.
+    pub allow_actions: bool,
+    /// Skip the per-step confirmation. Blocked steps stay blocked regardless of this.
+    pub skip_allow: bool,
 }
 
 impl Default for Settings {
@@ -53,11 +121,48 @@ impl Default for Settings {
             cloud_api_key: String::new(),
             whisper_cli: String::new(),
             whisper_model: String::new(),
+            speak_replies: false,
+            voice_engine: VoiceEngine::System,
+            voice_cloud: VoiceCloud::Openai,
+            voice_name: String::new(),
+            voice_cloud_model: String::new(),
+            voice_api_key: String::new(),
+            kokoro_model: String::new(),
+            kokoro_voices_dir: String::new(),
+            voice_local_name: "af_heart".into(),
+            custom_actions: Vec::new(),
+            grounding: true,
+            second_brain: String::new(),
+            allow_actions: false,
+            skip_allow: false,
         }
     }
 }
 
 impl Settings {
+    /// One place that decides what a custom action may be. The panel trims as it types and this
+    /// runs again on the way to disk, so a hand-edited settings.json gets the same list and a
+    /// chip can never be wider than the row it shares.
+    pub fn sanitized(mut self) -> Self {
+        self.custom_actions = self
+            .custom_actions
+            .into_iter()
+            .filter_map(|action| {
+                let label = action.label.replace(['\r', '\n'], " ").trim().to_string();
+                let prompt = action.prompt.trim().to_string();
+                if label.is_empty() || prompt.is_empty() {
+                    return None;
+                }
+                Some(CustomAction {
+                    label: label.chars().take(MAX_ACTION_LABEL).collect(),
+                    prompt: prompt.chars().take(MAX_ACTION_PROMPT).collect(),
+                })
+            })
+            .take(MAX_ACTIONS)
+            .collect();
+        self
+    }
+
     /// Defaults for whichever provider is selected, for the settings popover.
     pub fn for_provider(provider: Provider) -> Self {
         match provider {
@@ -123,6 +228,17 @@ impl Settings {
         }
     }
 
+    /// The cloud voice's key. Its own field wins, then the cloud key, then the chat key `cloud`
+    /// already resolved (saved field, legacy field, or the environment), so one saved key is
+    /// enough for chat and speech both.
+    pub fn voice_key(&self) -> String {
+        let own = self.voice_api_key.trim();
+        if !own.is_empty() {
+            return own.to_owned();
+        }
+        self.cloud().api_key
+    }
+
     /// Environment variables win over the saved file, so a user can point
     /// Nova at a local endpoint without opening the settings popover.
     pub fn with_env(mut self) -> Self {
@@ -163,6 +279,21 @@ impl Settings {
         }
         if let Ok(v) = std::env::var("NOVA_CLOUD_API_KEY") {
             self.cloud_api_key = v;
+        }
+        if let Ok(v) = std::env::var("NOVA_KOKORO_MODEL") {
+            if !v.trim().is_empty() {
+                self.kokoro_model = v;
+            }
+        }
+        if let Ok(v) = std::env::var("NOVA_KOKORO_VOICES") {
+            if !v.trim().is_empty() {
+                self.kokoro_voices_dir = v;
+            }
+        }
+        if let Ok(v) = std::env::var("NOVA_BRAIN") {
+            if !v.trim().is_empty() {
+                self.second_brain = v;
+            }
         }
         self
     }
@@ -209,6 +340,21 @@ pub fn build_request(settings: &Settings, system: &str, user: &str) -> ChatReque
             api_key: None,
         },
     }
+}
+
+/// A request with caller-built messages and, optionally, a `tools` array already in the
+/// provider's shape. The agent loop uses this; everything else keeps `build_request`.
+pub fn request_with(
+    settings: &Settings,
+    messages: serde_json::Value,
+    tools: Option<serde_json::Value>,
+) -> ChatRequest {
+    let mut request = build_request(settings, "", "");
+    request.body["messages"] = messages;
+    if let Some(tools) = tools {
+        request.body["tools"] = tools;
+    }
+    request
 }
 
 /// Pull the assistant text out of either provider response envelope.
@@ -353,11 +499,31 @@ fn response(req: ChatRequest) -> Result<reqwest::blocking::Response, String> {
     Ok(response)
 }
 
-pub(crate) fn stream(req: ChatRequest, delta: &dyn Fn(&str)) -> Result<String, String> {
+/// One tool call the model asked for. `arguments` is always a JSON object; OpenAI streams it as
+/// an argument-string that has to be assembled across chunks, Ollama sends it whole.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// One model turn: what it said and what it wants done. No calls means this turn is the answer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Turn {
+    pub text: String,
+    pub calls: Vec<ToolCall>,
+}
+
+/// Streams one model turn, forwarding text deltas as they arrive and collecting tool calls.
+/// The plain-stream behavior (`stream`) is this function without the calls.
+pub(crate) fn stream_turn(req: ChatRequest, delta: &dyn Fn(&str)) -> Result<Turn, String> {
     use std::io::{BufRead, BufReader, Read};
     let cloud = req.url.ends_with("/chat/completions");
     let reader = BufReader::new(response(req)?.take(4 * 1024 * 1024));
-    let mut result = String::new();
+    let mut turn = Turn::default();
+    let mut argument_fragments: Vec<String> = Vec::new();
+    let mut finished = false;
     for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
         let payload = if cloud {
@@ -369,7 +535,8 @@ pub(crate) fn stream(req: ChatRequest, delta: &dyn Fn(&str)) -> Result<String, S
             line.trim()
         };
         if payload == "[DONE]" {
-            return Ok(result);
+            finished = true;
+            break;
         }
         if payload.is_empty() {
             continue;
@@ -387,18 +554,87 @@ pub(crate) fn stream(req: ChatRequest, delta: &dyn Fn(&str)) -> Result<String, S
             })
             .and_then(|v| v.as_str())
         {
-            result.push_str(content);
+            turn.text.push_str(content);
             delta(content);
+        }
+        if cloud {
+            if let Some(calls) = value
+                .pointer("/choices/0/delta/tool_calls")
+                .and_then(|v| v.as_array())
+            {
+                for call in calls {
+                    let index = call["index"].as_u64().unwrap_or(0) as usize;
+                    while argument_fragments.len() <= index {
+                        argument_fragments.push(String::new());
+                        turn.calls.push(ToolCall {
+                            id: String::new(),
+                            name: String::new(),
+                            arguments: serde_json::Value::Null,
+                        });
+                    }
+                    let slot = &mut turn.calls[index];
+                    if let Some(id) = call["id"].as_str() {
+                        slot.id = id.to_string();
+                    }
+                    if let Some(name) = call.pointer("/function/name").and_then(|v| v.as_str()) {
+                        slot.name = name.to_string();
+                    }
+                    if let Some(fragment) =
+                        call.pointer("/function/arguments").and_then(|v| v.as_str())
+                    {
+                        argument_fragments[index].push_str(fragment);
+                    }
+                }
+            }
+        } else if let Some(calls) = value.pointer("/message/tool_calls").and_then(|v| v.as_array()) {
+            for (position, call) in calls.iter().enumerate() {
+                let name = call
+                    .pointer("/function/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let arguments = call
+                    .pointer("/function/arguments")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                turn.calls.push(ToolCall {
+                    id: call["id"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("call_{position}")),
+                    name,
+                    arguments,
+                });
+            }
         }
         if value["done"] == true
             || value
                 .pointer("/choices/0/finish_reason")
                 .is_some_and(|v| v.is_string())
         {
-            return Ok(result);
+            finished = true;
+            break;
         }
     }
-    Err("The model connection closed before the answer finished.".into())
+    if !finished {
+        return Err("The model connection closed before the answer finished.".into());
+    }
+    for (slot, fragment) in turn.calls.iter_mut().zip(argument_fragments) {
+        if slot.arguments.is_null() {
+            slot.arguments = if fragment.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&fragment)
+                    .unwrap_or(serde_json::json!({ "_unparsed": fragment }))
+            };
+        }
+    }
+    Ok(turn)
+}
+
+/// The pre-tool stream: text only, exactly as it always was.
+pub(crate) fn stream(req: ChatRequest, delta: &dyn Fn(&str)) -> Result<String, String> {
+    stream_turn(req, delta).map(|turn| turn.text)
 }
 
 fn chat_steps(settings: &Settings, user: &str) -> Result<Vec<String>, String> {
@@ -587,6 +823,49 @@ mod tests {
         assert_eq!(parsed.model, "llama3");
         assert_eq!(parsed.provider, Provider::Openai);
         assert!(parsed.api_key.is_empty());
+        // The two fields added for custom buttons and grounding must not break an old file.
+        assert!(parsed.custom_actions.is_empty());
+        assert!(parsed.grounding);
+    }
+
+    #[test]
+    fn custom_actions_are_trimmed_filtered_and_capped() {
+        let action = |label: &str, prompt: &str| CustomAction {
+            label: label.into(),
+            prompt: prompt.into(),
+        };
+        let settings = Settings {
+            custom_actions: vec![
+                action("  Polite reply  ", "\n Rewrite politely \n"),
+                action("   ", "no label"),
+                action("no prompt", " "),
+                action(&"x".repeat(40), &"y".repeat(MAX_ACTION_PROMPT + 40)),
+            ]
+            .into_iter()
+            .chain((0..MAX_ACTIONS).map(|n| action(&format!("extra {n}"), "do it")))
+            .collect(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(settings.custom_actions.len(), MAX_ACTIONS);
+        assert_eq!(settings.custom_actions[0].label, "Polite reply");
+        assert_eq!(settings.custom_actions[0].prompt, "Rewrite politely");
+        assert_eq!(settings.custom_actions[1].label.chars().count(), MAX_ACTION_LABEL);
+        assert_eq!(
+            settings.custom_actions[1].prompt.chars().count(),
+            MAX_ACTION_PROMPT
+        );
+        // A newline in a label would wrap the chip, so it collapses to a space instead.
+        assert_eq!(
+            Settings {
+                custom_actions: vec![action("two\nlines", "p")],
+                ..Settings::default()
+            }
+            .sanitized()
+            .custom_actions[0]
+                .label,
+            "two lines"
+        );
     }
 
     /// Exercises the real HTTP boundary against a stub provider. Ignored by

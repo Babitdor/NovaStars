@@ -1,6 +1,16 @@
 :root {
   color-scheme: dark;
   font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  /* One navy, one warm ink, one accent. The other hues are state, not decoration. */
+  --ink: #10152f;
+  --ink-deep: #080d23;
+  --paper: #fff4df;
+  --dim: rgba(236, 238, 244, 0.58);
+  --accent: #f0956b;
+  --accent-ink: #3a1c12;
+  --line: rgba(255, 244, 223, 0.16);
+  /* shadows carry the navy, so nothing sits on generic black */
+  --lift: 0 10px 26px rgba(5, 8, 26, 0.55);
 }
 
 * { box-sizing: border-box; }
@@ -104,8 +114,9 @@ input {
   padding: 11px 12px;
   border-radius: 14px;
   background: rgba(16, 21, 47, 0.97);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  border: 1px solid var(--line);
+  /* a lit top edge plus a navy shadow: one light source, matching the sprite */
+  box-shadow: inset 0 1px 0 rgba(255, 244, 223, 0.08), var(--lift);
   color: #fff4df;
   transform-origin: top left;
   animation: panel-in 150ms cubic-bezier(0.2, 0.9, 0.3, 1);
@@ -119,6 +130,7 @@ input {
 
 /* the dot doubles as the collapse control */
 .mini-dot {
+  position: relative;
   flex: none;
   width: 14px;
   height: 14px;
@@ -130,7 +142,10 @@ input {
   transition: transform 140ms ease;
 }
 
+/* the dot stays 14px, the click target is a comfortable 28px */
+.mini-dot::after { content: ""; position: absolute; inset: -7px; border-radius: 50%; }
 .mini-dot:hover { transform: scale(1.2); }
+.mini-dot:active { transform: scale(1); }
 .mini-dot.paused { filter: saturate(0.3); }
 .avatar-mini { width: 32px; height: 32px; border-radius: 0; background: transparent; }
 .thinking .avatar-mini { outline: 1px dashed #fff4df; outline-offset: 2px; }
@@ -139,7 +154,8 @@ input {
   flex: 1;
   font-size: 11px;
   letter-spacing: 0.02em;
-  color: rgba(236, 238, 244, 0.52);
+  font-variant-numeric: tabular-nums;
+  color: var(--dim);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -150,18 +166,31 @@ input {
 .ghost {
   font: inherit;
   font-size: 11px;
-  padding: 3px 7px;
+  min-height: 24px;
+  padding: 4px 8px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
-  color: rgba(236, 238, 244, 0.6);
+  color: var(--dim);
   cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, translate 90ms ease;
 }
 
-.ghost:hover {
+.ghost:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.08);
   color: #eceef4;
 }
+
+.ghost:active:not(:disabled) { translate: 0 1px; }
+
+/* Every toggle shares one on-state; the toolbar rules further down only retint it. */
+.ghost[aria-pressed="true"] {
+  background: rgba(240, 149, 107, 0.16);
+  border-color: rgba(240, 149, 107, 0.45);
+  color: var(--paper);
+}
+
+.ghost:disabled { opacity: 0.4; cursor: default; }
 
 .task-input {
   width: 100%;
@@ -214,27 +243,30 @@ input {
   border: 1px solid transparent;
   border-radius: 9px;
   cursor: pointer;
-  transition: transform 120ms ease, background 140ms ease;
+  transition: transform 120ms ease, background 140ms ease, box-shadow 140ms ease;
 }
 
+/* At this size a flat accent with a tinted glow reads cleaner than a two-stop gradient. */
 .primary {
-  background: linear-gradient(180deg, #ffb28c, #ef8158);
-  color: #3a1c12;
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: 0 3px 10px rgba(240, 149, 107, 0.22);
 }
 
 .secondary {
   background: rgba(255, 255, 255, 0.07);
-  border-color: rgba(255, 255, 255, 0.1);
+  border-color: var(--line);
   color: rgba(236, 238, 244, 0.82);
 }
 
-.primary:hover:not(:disabled),
-.secondary:hover:not(:disabled) { transform: translateY(-1px); }
-
+.primary:hover:not(:disabled) { background: #f7a077; box-shadow: 0 4px 14px rgba(240, 149, 107, 0.32); }
 .secondary:hover:not(:disabled) { background: rgba(255, 255, 255, 0.12); }
 
+.primary:active:not(:disabled),
+.secondary:active:not(:disabled) { transform: translateY(1px); box-shadow: none; }
+
 .primary:disabled,
-.secondary:disabled { opacity: 0.45; cursor: default; }
+.secondary:disabled { opacity: 0.45; cursor: default; box-shadow: none; }
 
 .settings {
   display: flex;
@@ -244,6 +276,19 @@ input {
 }
 
 .settings label { font-size: 11px; color: #d2c7b3; margin-top: 4px; }
+
+/* The Voice block: engine first, then only the fields that engine needs, then one status line. */
+.voice-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 244, 223, 0.04);
+}
+
+.voice-section .row { align-items: center; flex-wrap: wrap; }
 
 .note {
   font-size: 11.5px;
@@ -314,10 +359,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .command-pill > span { color: #e4d5ad; }
 .command-pill input { flex: 1; width: 0; min-width: 0; background: transparent; border: 0; color: #fff4df; padding: 7px 0; font-size: 13px; }
 .command-pill input:focus-visible { outline-offset: 0; }
-.send { background: #fff4df; color: #10152f; border: 0; border-radius: 50%; width: 28px; height: 28px; font-size: 20px; cursor: pointer; }
+.send { background: var(--paper); color: var(--ink); border: 0; border-radius: 50%; width: 28px; height: 28px; font-size: 20px; cursor: pointer; transition: background 120ms ease, scale 90ms ease; }
+.send:hover:not(:disabled) { background: #ffffff; }
+.send:active:not(:disabled) { scale: 0.92; }
 .send:disabled { opacity: 0.4; cursor: default; }
-.companion-controls { display: flex; align-items: center; justify-content: space-between; }
-.companion-controls select { max-width: 220px; color: #e3d9c4; background: #10152f; border: 1px solid #fff4df25; border-radius: 6px; padding: 5px; font: inherit; font-size: 11px; }
+/* Three children now, so the select takes the slack instead of spreading them apart. */
+.companion-controls { display: flex; align-items: center; gap: 5px; }
+.companion-controls select { flex: 1; min-width: 0; max-width: 220px; color: #e3d9c4; background: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 5px; font: inherit; font-size: 11px; }
+.companion-controls .ghost { flex: none; }
 .context-editor { display: flex; flex-direction: column; gap: 4px; }
 .context-heading { display: flex; justify-content: space-between; align-items: center; min-width: 0; gap: 6px; }
 .context-heading label { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -350,28 +399,121 @@ kbd { font: inherit; font-size: 10px; border: 1px solid #fff4df28; padding: 1px 
 
 .compact-palette { padding: 3px; }
 
-.selection-wheel {
-  position: relative;
-  height: 145px;
-  width: 228px;
+/* Three bubbles above the companion. The window is frozen while this is shown, so the
+   bubbles never dodge the pointer. */
+.selection-arc { position: relative; height: 150px; width: 228px; }
+.arc-center {
+  position: absolute;
+  left: 50%;
+  top: 90px;
+  width: 56px;
+  height: 56px;
+  translate: -50%;
+  display: grid;
+  place-items: center;
+  filter: drop-shadow(0 3px 5px #080b2580);
 }
-.selection-wheel button { position: absolute; white-space: nowrap; }
-.selection-center {
-  left: 88px;
-  top: 45px;
-  width: 52px;
-  height: 52px;
-  padding: 0;
+.arc-bubble {
+  position: absolute;
+  padding: 5px 10px;
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  color: #fff4df;
+  background: #10152fed;
+  border: 1px solid #fff4df35;
+  border-radius: 12px 12px 12px 3px;
+  box-shadow: 0 2px 6px #080b2580;
+  min-height: 26px;
   cursor: pointer;
-  border-radius: 50%;
-  border: 1px solid #fff4df45;
-  background: #10152f;
+  animation: arc-pop 140ms ease-out both;
+  transition: background 120ms ease;
 }
-.selection-wheel .secondary { background: #10152f; color: #fff4df; }
-.selection-wheel .secondary:nth-child(2) { left: 50%; top: 4px; translate: -50%; }
-.selection-wheel .secondary:nth-child(3) { right: 2px; top: 57px; }
-.selection-wheel .secondary:nth-child(4) { left: 50%; bottom: 4px; translate: -50%; }
-.selection-wheel .secondary:nth-child(5) { left: 2px; top: 57px; }
+.arc-bubble:hover { background: #262e59; }
+.arc-bubble:active { scale: 0.96; }
+.arc-bubble-0 { left: 2px; top: 34px; }
+.arc-bubble-1 { left: 50%; top: 2px; translate: -50%; animation-delay: 20ms; }
+.arc-bubble-2 { right: 2px; top: 34px; animation-delay: 40ms; }
+@keyframes arc-pop { from { opacity: 0; scale: 0.55; } to { opacity: 1; scale: 1; } }
+@media (prefers-reduced-motion: reduce) { .arc-bubble { animation: none; } }
+
+/* The answer bubble: the companion keeps its spot on top and the bubble grows underneath it, so
+   the text you selected (normally above the pointer) stays clear. */
+.selection-arc.bubble-stage {
+  width: auto;
+  height: auto;
+  min-width: 240px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 6px;
+}
+.bubble-stage .arc-center { position: static; translate: none; width: 44px; height: 44px; }
+.answer-bubble {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: 288px;
+  padding: 8px 10px 6px;
+  border-radius: 13px 13px 13px 5px;
+  background: #10152ff2;
+  border: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 rgba(255, 244, 223, 0.07), var(--lift);
+  color: var(--paper);
+  text-align: left;
+  animation: bubble-in 150ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+/* code and tables get a wider, squarer box; prose keeps the round bubble */
+.answer-bubble.wide { max-width: 348px; border-radius: 9px 9px 9px 4px; }
+.answer-bubble.pinned { border-color: rgba(240, 149, 107, 0.5); }
+.answer-bubble.failed { color: #ffb2a0; }
+/* one soft square rotated into a cloud tail, not a hard triangle */
+.answer-bubble::after {
+  content: "";
+  position: absolute;
+  left: 18px;
+  bottom: -5px;
+  width: 9px;
+  height: 9px;
+  rotate: 45deg;
+  border-radius: 0 0 3px 0;
+  background: #10152ff2;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.answer-text {
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.answer-text:not(.expanded) {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.answer-text.expanded { max-height: 190px; overflow-y: auto; }
+.answer-actions { display: flex; flex-wrap: wrap; gap: 2px; }
+.answer-actions .ghost { min-height: 20px; padding: 2px 6px; font-size: 10.5px; }
+.thinking-dots { display: flex; gap: 4px; padding: 5px 2px; }
+.thinking-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: dot-bob 1s ease-in-out infinite;
+}
+.thinking-dots span:nth-child(2) { animation-delay: 150ms; }
+.thinking-dots span:nth-child(3) { animation-delay: 300ms; }
+@keyframes bubble-in { from { opacity: 0; scale: 0.94; } }
+@keyframes dot-bob { 0%, 100% { translate: 0 0; opacity: 0.4; } 50% { translate: 0 -3px; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .answer-bubble, .thinking-dots span { animation: none; }
+}
 
 .inline-suggestion {
   margin: 2px;
@@ -419,13 +561,25 @@ kbd { font: inherit; font-size: 10px; border: 1px solid #fff4df28; padding: 1px 
 .nova-notice { font-size: 12px; color: #efceaa; }
 .context-image { max-width: 100%; max-height: 96px; align-self: flex-start; object-fit: contain; }
 
-.screen-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; }
+/* role=toolbar in the panel: the buttons wrap, the row keeps its rhythm */
+.screen-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.screen-controls .ghost { flex: 0 0 auto; }
 .share-toggle[aria-pressed="true"] { color: #baf7d5; border-color: #6bb68a; }
 .sharing-status { color: #baf7d5; font-size: 11px; padding: 4px 6px; }
 .sharing-badge {
   position: absolute; top: 3px; left: 3px; width: 10px; height: 10px;
   border-radius: 50%; border: 2px solid #10152f; background: #baf7d5;
 }
+.watch-badge {
+  position: absolute; bottom: -6px; left: 50%; translate: -50%;
+  padding: 1px 5px; border-radius: 7px; background: #10152f; color: #efceaa;
+  border: 1px solid #efceaa5c; font-size: 10px; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.watch-toggle[aria-pressed="true"] { color: #efceaa; border-color: #efceaa8c; }
+.watch-feed { display: grid; gap: 4px; max-height: 120px; overflow: auto; }
+.watch-status { color: #efceaa; font-size: 11px; }
+.watch-note { color: #e1dfef; font-size: 12px; border-left: 2px solid #efceaa5c; padding-left: 6px; }
 .mouse-controls { font-size: 12px; }
 .mouse-controls summary { cursor: pointer; padding: 5px 2px; }
 .mouse-controls form { display: grid; gap: 6px; }
@@ -449,3 +603,299 @@ kbd { font: inherit; font-size: 10px; border: 1px solid #fff4df28; padding: 1px 
   background: #10152f; color: #fff4df; padding: 8px 10px; border: 1px solid #fff4df50; border-radius: 8px;
 }
 .snip-hint button { margin-left: 10px; }
+
+/* ---------- one icon system ----------
+   Every glyph is aria-hidden, so a control keeps the accessible name its text or aria-label
+   already had. Ghost, primary and tab buttons share the same inline row. */
+
+.ghost, .tab, .primary, .secondary, .quick, .send, .mouse-controls summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.status-label, .reply-source, .privacy-note, .error, .companion-hint > span, .tools-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ghost svg, .tab svg, .primary svg, .secondary svg, .quick svg, .send svg,
+.watch-status svg, .sharing-status svg { flex: none; }
+.secondary svg, .ghost svg { opacity: 0.8; }
+.ghost:hover:not(:disabled) svg, .secondary:hover:not(:disabled) svg, .tab:hover svg { opacity: 1; }
+.ghost[aria-pressed="true"] svg, .tab[aria-pressed="true"] svg { opacity: 1; color: var(--accent); }
+
+/* ---------- header ---------- */
+
+/* the label keeps its ellipsis, now on the text rather than on a flex row */
+.status-label { flex: 1; gap: 6px; }
+.status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: #6f7691; }
+.status-dot.ready { background: #8fd6a0; box-shadow: 0 0 6px #8fd6a066; }
+.status-dot.listening { background: #b9a6f2; box-shadow: 0 0 6px #b9a6f266; }
+.status-dot.thinking,
+.status-dot.working { background: var(--accent); box-shadow: 0 0 6px #f0956b66; animation: status-pulse 1.3s ease-in-out infinite; }
+@keyframes status-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+.status-count {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(236, 238, 244, 0.72);
+}
+
+/* ---------- tabs ---------- */
+
+.tab {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.tab:hover { background: rgba(255, 255, 255, 0.05); color: #eceef4; }
+.tab[aria-pressed="true"] { background: rgba(255, 244, 223, 0.09); border-color: var(--line); color: var(--paper); }
+
+/* ---------- fields ---------- */
+
+.task-input { transition: border-color 120ms ease, box-shadow 140ms ease, background 140ms ease; }
+.task-input:focus {
+  border-color: rgba(240, 149, 107, 0.55);
+  box-shadow: 0 0 0 3px rgba(240, 149, 107, 0.12);
+}
+
+/* The select is the one control whose platform chrome cannot be tinted, so the chevron is drawn
+   here; without it an appearance:none select reads as a text field. */
+select.task-input,
+.companion-controls select {
+  appearance: none;
+  padding-right: 24px;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6' fill='none' stroke='%23b9b5c6' stroke-width='1.6' stroke-linecap='round'><path d='M1 1l4 4 4-4'/></svg>");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  cursor: pointer;
+}
+
+/* ---------- settings ----------
+   The markup stays one flat column; a hairline and a caption turn each label into a group. */
+
+.settings > label {
+  margin-top: 11px;
+  padding-top: 10px;
+  border-top: 1px solid #fff4df14;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: #a9a4b8;
+}
+.settings > label:first-child { margin-top: 2px; padding-top: 0; border-top: 0; }
+/* a column stretches its children; the test buttons stay button-sized unless they are the CTA */
+.settings > button.secondary { align-self: flex-start; }
+.settings > button.add-action { margin-top: 0; }
+
+/* One custom action per row: label, instruction, remove. Both fields shrink together, so the row
+   fits the 360px card instead of scrolling it sideways. */
+.action-editor { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.action-editor .task-input { flex: 1 1 0; min-width: 0; }
+.action-editor button { flex: none; }
+
+/* A switch in the same flat column: the checkbox keeps its own size, the text wraps beside it.
+   It is a direct child label, so it has to undo the caption styling that marks the groups. */
+.settings .setting-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: #d2c7b3;
+}
+.settings .setting-toggle input { flex: none; margin: 2px 0 0; accent-color: var(--accent); }
+
+/* ---------- task card ---------- */
+
+.step-card {
+  padding: 10px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: rgba(255, 244, 223, 0.035);
+}
+.goal-row { display: flex; gap: 6px; align-items: center; }
+.goal-row .task-input { flex: 1; min-width: 0; }
+
+/* ---------- companion ---------- */
+
+/* the pill draws focus for the whole control, so the input must not add a second, square ring */
+.command-pill input:focus-visible { outline: none; }
+.command-pill { transition: border-color 120ms ease, box-shadow 140ms ease; }
+.command-pill:focus-within {
+  border-color: rgba(240, 149, 107, 0.55);
+  box-shadow: 0 0 0 3px rgba(240, 149, 107, 0.12);
+}
+.pill-icon { flex: none; color: #e4d5ad; }
+
+/* What the next request is grounded in: one dim line, never two. A long window title belongs to
+   the title attribute, not to a wrapping row that would push the answer down. */
+.grounding {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0 2px;
+  font-size: 10.5px;
+  color: rgba(236, 238, 244, 0.4);
+}
+.grounding svg { flex: none; opacity: 0.7; }
+.grounding span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* What the agent is doing with the notes while it works, one dim line under the stream. */
+.tool-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: 10.5px;
+  color: rgba(236, 238, 244, 0.4);
+}
+.tool-line svg { flex: none; opacity: 0.7; }
+
+/* A permission ask: the loop is parked until one of the two buttons resolves it. */
+.ask-bubble {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 244, 223, 0.05);
+  font-size: 11px;
+  color: var(--paper);
+}
+.ask-bubble > svg { flex: none; margin-top: 1px; opacity: 0.7; }
+.ask-bubble .ask-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ask-bubble .ask-text span { color: rgba(236, 238, 244, 0.5); }
+.ask-bubble .ask-actions { display: flex; gap: 4px; flex: none; }
+
+/* The per-monitor drawing surface: a transparent, click-through canvas over the whole display. */
+.overlay-root { width: 100%; height: 100%; }
+.overlay-canvas { width: 100%; height: 100%; display: block; }
+.overlay-status { position: fixed; top: 0; left: 0; color: transparent; user-select: none; }
+
+/* the primary action of the panel is the one filled control in it */
+.send { background: var(--accent); color: var(--accent-ink); justify-content: center; }
+.send:hover:not(:disabled) { background: #f7a077; }
+.spin { animation: spin 900ms linear infinite; }
+@keyframes spin { to { rotate: 360deg; } }
+
+.quick {
+  justify-content: center;
+  min-width: 30px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #d8d4e4;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.quick:hover:not(:disabled) { background: rgba(240, 149, 107, 0.16); border-color: rgba(240, 149, 107, 0.4); color: var(--paper); }
+/* the older .quick-actions button rule wins on specificity, so the glyph box is set here */
+.quick-actions .quick { padding: 0 8px; font-size: 12px; }
+
+/* Chips the user wrote: same box as the built-in four, tinted so the row reads as two sets. */
+.quick.custom {
+  border-color: rgba(212, 180, 131, 0.4);
+  background: rgba(212, 180, 131, 0.08);
+  color: #e9dcc0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quick.custom:hover:not(:disabled) {
+  background: rgba(212, 180, 131, 0.18);
+  border-color: rgba(212, 180, 131, 0.55);
+  color: var(--paper);
+}
+
+/* One focus treatment everywhere: a warm border with a soft halo. The 2px outline the base
+   stylesheet puts on every control reads as a hard rectangle inside the rounded fields. */
+input:focus-visible, textarea:focus-visible, select:focus-visible { outline: none; }
+.context-editor textarea:focus,
+.companion-controls select:focus,
+.settings select:focus {
+  border-color: rgba(240, 149, 107, 0.55);
+  box-shadow: 0 0 0 3px rgba(240, 149, 107, 0.12);
+}
+
+/* the bubble's five meta actions are 12px glyphs on a dark card: they need the full stroke */
+.answer-actions .ghost { color: #b3aec2; width: 24px; height: 22px; }
+.answer-actions .ghost svg { opacity: 1; width: 13px; height: 13px; }
+.answer-actions .ghost:hover:not(:disabled) { color: var(--paper); }
+.quick:disabled { opacity: 0.45; cursor: default; }
+
+.companion-hint { display: grid; gap: 5px; margin: 6px 0; }
+.companion-hint > span { gap: 7px; }
+.companion-hint svg { color: #dac9a8; flex: none; }
+kbd { background: rgba(255, 255, 255, 0.05); }
+
+.reply-source svg, .privacy-note svg { color: #9c98ab; }
+.privacy-note { align-items: flex-start; gap: 6px; }
+.privacy-note svg { margin-top: 2px; }
+
+.error {
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 122, 94, 0.3);
+  background: rgba(255, 122, 94, 0.1);
+  color: #ffb2a0;
+}
+.error svg { margin-top: 1px; flex: none; }
+
+/* clipboard and watches stay reachable, but as a quiet row of its own */
+.tools-toggle { gap: 6px; }
+
+.nova-notice { display: flex; align-items: center; gap: 6px; }
+.nova-notice svg { flex: none; color: #efceaa; }
+.nova-notice span { min-width: 0; }
+
+/* ---------- answer bubble ---------- */
+
+/* five tiny actions as glyphs instead of five words: the bubble stays under 300px */
+.answer-actions .ghost {
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  justify-content: center;
+}
+.answer-actions .ghost[aria-pressed="true"] { color: var(--paper); }
+
+/* ---------- scrollbars + depth ---------- */
+
+.card { background: linear-gradient(180deg, rgba(22, 28, 62, 0.98), rgba(12, 17, 38, 0.98)); }
+
+.companion-output, #root, .watch-feed, .clipboard-preview { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }
+.companion-output::-webkit-scrollbar, #root::-webkit-scrollbar { width: 6px; }
+.companion-output::-webkit-scrollbar-thumb, #root::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-dot, .spin { animation: none !important; }
+}

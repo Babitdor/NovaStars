@@ -1,0 +1,36 @@
+# Vendored fork of kokoro-en 0.1.5-lineage (crate published as 0.1.4), patched for Nova.
+# See VENDOR-NOTE.md for why this exists and what changed. Apache-2.0, see LICENSE.
+[package]
+name = "kokoro-en"
+description = "A lightweight, offline Rust inference library for Kokoro TTS - an 82M-parameter open-weights text-to-speech model."
+version = "0.1.4"
+edition = "2024"
+keywords = ["TTS", "Offline", "Lite", "AI", "Synthesizer"]
+license = "Apache-2.0"
+repository = "https://github.com/pguso/kokoro.git"
+
+[features]
+# Upstream's `g2p-espeak` activates misaki-rs's bundled espeak-ng, which needs CMake at build
+# time. It stays available for parity with upstream but is off by default; the embedded CMUdict
+# and Misaki cover everyday English.
+default = []
+g2p-espeak = ["misaki-rs/espeak"]
+misaki-lean = []
+
+[dependencies]
+bincode = "2.0"
+cmudict-fast = "0.8.0"
+fancy-regex = "0.14"
+futures = "0.3.31"
+log = "0.4.29"
+misaki-rs = { version = "0.3.0", default-features = false }
+ndarray = "0.17.2"
+# Pinned exactly: rc.15 fixed the Windows build-script panics of rc.12-rc.13, renamed the EP
+# module, and introduced per-process environments, all of which this fork's lib.rs targets.
+ort = { version = "=2.0.0-rc.15", features = ["ndarray"] }
+pin-project = "1.1.10"
+regex = "1.12.2"
+tokio = { version = "1.49.0", features = ["fs", "rt-multi-thread", "time", "sync"] }
+
+[build-dependencies]
+cc = "1.2.53"

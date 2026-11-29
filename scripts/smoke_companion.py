@@ -18,6 +18,15 @@ MOCK = """
 const callbacks = new Map(), events = new Map();
 let nextId = 0;
 window.calls = [];
+// Playback is what the voice tests watch: audio crosses IPC as base64, so every play is recorded
+// with the blob URL the renderer built for those bytes.
+window.played = [];
+HTMLMediaElement.prototype.play = function () {
+  window.played.push(this.src);
+  // Let the sentence sequencer advance exactly as a real ended event would.
+  queueMicrotask(() => this.dispatchEvent(new Event("ended")));
+  return Promise.resolve();
+};
 window.fireNova = (event, payload) => {
   for (const id of events.get(event) || []) callbacks.get(id)?.({event, id, payload});
 };
@@ -39,23 +48,87 @@ window.__TAURI_INTERNALS__ = {
       provider: 'openai', base_url: 'https://api.openai.com/v1', model: 'cloud-model', api_key: '',
       local_base_url: 'http://localhost:11434', local_model: 'llama3.2:3b',
       local_vision_model: 'qwen3.5:0.8b', whisper_cli: '', whisper_model: '',
-      cloud_base_url: '', cloud_model: '', cloud_api_key: ''
+      cloud_base_url: '', cloud_model: '', cloud_api_key: '',
+      voice_engine: 'system', voice_cloud: 'openai', voice_name: '', voice_cloud_model: '',
+      voice_api_key: '', kokoro_model: '', kokoro_voices_dir: '', voice_local_name: 'af_heart',
+      custom_actions: [{label: 'Polite reply', prompt: 'Rewrite politely'}], grounding: true,
+      second_brain: '', allow_actions: false, skip_allow: false
     };
+    if (cmd === 'brain_check' || cmd === 'brain_create') {
+      return args.path.includes('missing') ? Promise.reject('The notes folder ' + args.path + ' does not exist.')
+        : ['Root: ' + args.path, 'Context: ' + args.path + '/_context', 'Rules: AGENTS.md loaded with every reply.'];
+    }
+    if (cmd === 'resolve_ask' || cmd === 'stop_speaking') return true;
+    // Rust answers with '' when grounding is switched off, so the panel only ever shows a title
+    // the next request would actually send.
+    if (cmd === 'live_state') return 'Notepad · notes.txt';
+    if (cmd === 'copy_screen_text') return '412';
     if (cmd === 'ask_companion') {
       if (args.prompt === 'fail') throw 'Ollama unavailable';
+      // While the loop works the notes, the panel shows one dim line per tool call.
+      window.fireNova('nova-tool', {name: 'read_file', summary: 'reading _context/index.md'});
       if (args.prompt === 'markdown') {
         callbacks.get(args.chunks.id)({ index: 0, message: '## Build status' });
         await new Promise(resolve => setTimeout(resolve, 100));
         return {text: ['## Build status', '**fixed** with `npm i`', '- one', '- two', '',
           '1. first', '2. second', '', '> quoted', '',
           '<b>raw</b> and [docs](https://example.org/x)', '', '```', 'let ok = true;', '```'].join(String.fromCharCode(10)),
-          local: true, model: 'llama3.2:3b'};
+          local: true, model: 'llama3.2:3b', spoken: false};
+      }
+      if (args.prompt === 'stream speech') {
+        const id = 77;
+        window.fireNova('nova-reply', {id, text: 'First sentence. Second sentence.'});
+        window.fireNova('nova-speech-chunk', {id, seq: 0, mime: 'audio/mpeg', base64: 'SUQzBA=='});
+        window.fireNova('nova-speech-chunk', {id, seq: 1, mime: 'audio/mpeg', base64: 'SUQzBA=='});
+        return {text: 'First sentence. Second sentence.', local: true, model: 'llama3.2:3b', spoken: true};
+      }
+      if (args.context === 'long text') return {text: ('A sentence of the answer. ').repeat(10), local: true, model: 'llama3.2:3b', spoken: false};
+      // Long enough that mid-flight UI (tool line, permission ask) is observable, not a flash.
+      if (args.prompt === 'slow') {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        return {text: 'finally done', local: true, model: 'llama3.2:3b', spoken: false};
       }
       callbacks.get(args.chunks.id)({ index: 0, message: "The build failed" });
       await new Promise(resolve => setTimeout(resolve, 350));
-      return {text: 'The build failed because a dependency is missing.', local: args.action !== 'reason', model: args.action === 'reason' ? 'cloud-model' : 'llama3.2:3b'};
+      return {text: 'The build failed because a dependency is missing.', local: args.action !== 'reason', model: args.action === 'reason' ? 'cloud-model' : 'llama3.2:3b', spoken: false};
     }
     if (cmd === 'transcribe_voice') return 'what is on screen';
+    // A cloud voice answers with the audio; the system voice answers with null.
+    if (cmd === 'speak_text' || cmd === 'speak_reply') return {mime: 'audio/mpeg', base64: 'SUQzBA=='};
+    if (cmd === 'speech_enabled') return true;
+    if (cmd === 'download_whisper') {
+      window.fireNova('nova-whisper', {step: 'model', done: 38852357, total: 77704715});
+      await new Promise(resolve => setTimeout(resolve, 400));
+      window.fireNova('nova-whisper', {step: 'cli', done: 9168428, total: 9168428});
+      return {provider: 'openai', base_url: 'https://api.openai.com/v1', model: 'cloud-model', api_key: '',
+        local_base_url: 'http://localhost:11434', local_model: 'llama3.2:3b',
+        local_vision_model: 'qwen3.5:0.8b', whisper_cli: 'C:/whisper/bin/whisper-cli.exe',
+        whisper_model: 'C:/whisper/models/ggml-tiny.en.bin',
+        cloud_base_url: '', cloud_model: '', cloud_api_key: '',
+        voice_engine: 'system', voice_cloud: 'openai', voice_name: '',
+        voice_cloud_model: '', voice_api_key: '',
+        kokoro_model: '', kokoro_voices_dir: '', voice_local_name: 'af_heart',
+        custom_actions: [{label: 'Polite reply', prompt: 'Rewrite politely'}], grounding: true,
+        second_brain: '', allow_actions: false, skip_allow: false};
+    }
+    if (cmd === 'download_kokoro') {
+      window.fireNova('nova-kokoro', {step: 'model', done: 46180558, total: 92361116});
+      await new Promise(resolve => setTimeout(resolve, 400));
+      window.fireNova('nova-kokoro', {step: 'af_heart.bin', done: 522240, total: 522240});
+      // A real download paints its last frame before it ends. Resolving in the same tick batches
+      // the 100% state away; holding it briefly keeps the frame observable, not a flash.
+      await new Promise(resolve => setTimeout(resolve, 800));
+      return {provider: 'openai', base_url: 'https://api.openai.com/v1', model: 'cloud-model', api_key: '',
+        local_base_url: 'http://localhost:11434', local_model: 'llama3.2:3b',
+        local_vision_model: 'qwen3.5:0.8b', whisper_cli: '', whisper_model: '',
+        cloud_base_url: '', cloud_model: '', cloud_api_key: '',
+        voice_engine: 'system', voice_cloud: 'openai', voice_name: '',
+        voice_cloud_model: '', voice_api_key: '',
+        kokoro_model: 'C:/kokoro/model_quantized.onnx', kokoro_voices_dir: 'C:/kokoro/voices',
+        voice_local_name: 'af_heart',
+        custom_actions: [{label: 'Polite reply', prompt: 'Rewrite politely'}], grounding: true,
+        second_brain: '', allow_actions: false, skip_allow: false};
+    }
     if (cmd === 'clipboard_history') return ['{"one":1}', 'second'];
     if (cmd === 'read_link') return {html: true, body: '<script>ignore()</script><main><p>Page text</p></main>'};
     if (cmd === 'decode_drop') return {name: args.name, text: atob(args.data)};
@@ -95,6 +168,17 @@ def main():
             page.wait_for_function("document.querySelector('.avatar-coin img')?.naturalWidth > 0")
             expect(page.locator('.avatar-coin [data-emotion="idle"]')).to_be_visible()
             assert page.locator('.avatar-coin img').evaluate("img => img.naturalWidth === 1536 && img.naturalHeight === 1024")
+            # C: the watch badge and cap text follow the backend events, not local state.
+            page.evaluate("fireNova('nova-watch', {state: 'watching', requests: 3})")
+            expect(page.locator(".watch-badge")).to_have_text("Watching · 3/20")
+            avatar.click()
+            expect(page.locator(".watch-status")).to_contain_text("Watching · 3/20 · local model only")
+            page.evaluate("fireNova('nova-watch-note', 'A dialog opened.')")
+            expect(page.locator(".watch-note")).to_have_text("A dialog opened.")
+            page.evaluate("fireNova('nova-watch', {state: 'stopped', requests: 3})")
+            expect(page.locator(".watch-status")).to_contain_text("Watch stopped · 3/20")
+            page.get_by_role("button", name="Collapse NovaStars").click()
+            expect(page.locator(".watch-badge")).to_have_count(0)
             avatar.click()
             question = page.get_by_role("textbox", name="Question or instruction")
             expect(question).to_be_focused()
@@ -115,6 +199,17 @@ def main():
             request = page.evaluate("calls.filter(c => c.cmd === 'ask_companion').at(-1).args")
             assert request["action"] == "explain"
             assert request["context"] == "error: dependency missing"
+            # A chip the user wrote sends its own instruction down the ordinary ask path, and the
+            # panel says what the request is grounded in.
+            expect(page.locator(".grounding")).to_contain_text("Notepad · notes.txt")
+            page.get_by_role("button", name="Polite reply", exact=True).click()
+            page.wait_for_function(
+                "calls.filter(c => c.cmd === 'ask_companion').at(-1).args.prompt === 'Rewrite politely'")
+            assert page.evaluate("calls.filter(c => c.cmd === 'ask_companion').at(-1).args.action") == "ask"
+            # One control copies what is readable on screen; no model is asked anything.
+            page.get_by_role("button", name="Copy text", exact=True).click()
+            page.wait_for_function("calls.some(c => c.cmd === 'copy_screen_text')")
+            expect(page.get_by_text("Copied 412 characters", exact=True)).to_be_visible()
             page.evaluate("fireNova('nova-attachment', {Ok: {name: 'Snipped text', text: '', image: {mime: 'image/png', data: 'AA=='}}})")
             expect(page.locator(".context-image")).to_have_count(1)
             expect(page.get_by_role("button", name="Explain", exact=True)).to_be_visible()
@@ -160,6 +255,39 @@ def main():
             assert answer.evaluate("el => el.scrollWidth <= el.clientWidth")
             page.get_by_role("button", name="Setup", exact=True).click()
             expect(page.get_by_label("Local Ollama model")).to_have_value("llama3.2:3b")
+            # The custom action editor and the grounding switch live in the same flat column.
+            expect(page.get_by_label("Action 1 label")).to_have_value("Polite reply")
+            expect(page.get_by_label("Action 1 prompt")).to_have_value("Rewrite politely")
+            expect(page.get_by_label("Ground answers in the app in front")).to_be_checked()
+            # The second brain: a path, a check that reports what was found, and the safety
+            # switches, where skipping confirmations only appears once actions are allowed.
+            page.get_by_label("Notes folder").fill("C:/notes")
+            expect(page.get_by_role("button", name="Check", exact=True)).to_be_enabled()
+            page.get_by_role("button", name="Check", exact=True).click()
+            expect(page.locator(".settings [role='status']")).to_contain_text("Root: C:/notes")
+            page.get_by_label("Notes folder").fill("C:/missing")
+            page.get_by_role("button", name="Check", exact=True).click()
+            expect(page.locator(".settings [role='status']")).to_contain_text("does not exist")
+            page.get_by_label("Notes folder").fill("C:/notes")
+            expect(page.get_by_label("Let Nova edit notes and run commands")).not_to_be_checked()
+            expect(page.get_by_label("Go ahead without asking first")).to_have_count(0)
+            page.get_by_label("Let Nova edit notes and run commands").check()
+            expect(page.get_by_label("Go ahead without asking first")).to_be_visible()
+            page.get_by_label("Let Nova edit notes and run commands").uncheck()
+            expect(page.get_by_label("Go ahead without asking first")).to_have_count(0)
+            page.get_by_role("button", name="Add action", exact=True).click()
+            expect(page.get_by_label("Action 2 label")).to_have_value("")
+            page.get_by_role("button", name="Remove action 2", exact=True).click()
+            expect(page.get_by_label("Action 2 label")).to_have_count(0)
+            expect(page.get_by_label("Action 1 label")).to_have_value("Polite reply")
+            page.get_by_role("button", name="Download voice (83 MB)").click()
+            expect(page.get_by_role("button", name="50% of the model")).to_be_visible()
+            expect(page.get_by_label("Whisper model file")).to_have_value("C:/whisper/models/ggml-tiny.en.bin")
+            expect(page.get_by_label("Whisper executable")).to_have_value("C:/whisper/bin/whisper-cli.exe")
+            expect(page.get_by_role("button", name="Download voice (83 MB)")).to_be_enabled()
+            # The download writes settings.json itself, so it must not need a Save click.
+            assert page.evaluate("calls.filter(c => c.cmd === 'download_whisper').length") == 1
+            assert page.evaluate("calls.filter(c => c.cmd === 'save_settings').length") == 0
             page.get_by_role("button", name="Test Ollama").click()
             expect(page.get_by_text("local-model replied: Nova ready")).to_be_visible()
             page.get_by_role("button", name="Test cloud").click()
@@ -182,10 +310,68 @@ def main():
             expect(page.locator('.dot-shell.paused')).to_be_visible()
             assert page.locator('.nova-sprite img').evaluate("img => getComputedStyle(img).animationPlayState === 'paused'")
             page.evaluate("fireNova('nova-state', {mode: 'follow', paused: false})")
-            page.evaluate("fireNova('nova-selection', 'const total = price * count;')")
-            expect(page.get_by_role("button", name="Explain", exact=True)).to_be_visible()
-            expect(page.get_by_role("button", name="Fix grammar", exact=True)).to_have_count(0)
-            page.get_by_role("button", name="Dismiss selection actions").click()
+            # B: three bubbles arc around the companion, which stays frozen while they show.
+            selected = "{text: 'const total = price * count;', x: 100, y: 200, width: 300, height: 18}"
+            page.evaluate(f"fireNova('nova-selection', {selected})")
+            expect(page.locator(".arc-bubble")).to_have_count(3)
+            assert page.locator(".selection-wheel").count() == 0, "the old radial wheel is gone"
+            page.wait_for_function("""() => calls.some(({cmd, args}) =>
+                cmd === 'set_expanded' && args.expanded && args.width === 228)""")
+            page.get_by_role("button", name="Translate", exact=True).click()
+            # Dots first: the answer is still in flight when the bubble appears.
+            expect(page.locator(".thinking-dots")).to_be_visible()
+            page.wait_for_function("calls.some(c => c.cmd === 'ask_companion' && c.args.action === 'translate')")
+            assert page.evaluate("calls.filter(c => c.cmd === 'ask_companion').at(-1).args.context") == "const total = price * count;"
+            expect(page.locator(".arc-bubble")).to_have_count(0)
+            # The answer lands in the bubble; the panel must not open over the text you selected.
+            expect(page.locator(".answer-text")).to_have_text("The build failed because a dependency is missing.")
+            expect(page.locator(".card")).to_have_count(0)
+            page.wait_for_function("""() => calls.some(({cmd, args}) =>
+                cmd === 'set_expanded' && args.expanded && args.width === 300)""")
+            page.get_by_role("button", name="Copy", exact=True).click()
+            page.wait_for_function("calls.some(c => c.cmd === 'clipboard_copy')")
+            assert page.evaluate("calls.filter(c => c.cmd === 'clipboard_copy').at(-1).args.text") == "The build failed because a dependency is missing."
+            page.get_by_role("button", name="Speak", exact=True).click()
+            page.wait_for_function("calls.some(c => c.cmd === 'speak_text')")
+            # Speak plays what Rust returns; the system voice returns nothing, because it has
+            # already spoken, so only a blob URL here proves the audio path ran.
+            page.wait_for_function("played.length >= 1 && played.at(-1).startsWith('blob:')")
+            pin = page.get_by_role("button", name="Pin", exact=True)
+            pin.click()
+            expect(pin).to_have_attribute("aria-pressed", "true")
+            # Replace types over the live selection and closes the bubble.
+            page.get_by_role("button", name="Replace", exact=True).click()
+            page.wait_for_function("calls.some(c => c.cmd === 'replace_selection')")
+            assert page.evaluate("calls.filter(c => c.cmd === 'replace_selection').at(-1).args.text") == "The build failed because a dependency is missing."
+            # Replace re-checks the live selection first, so it carries the text it was written for.
+            assert page.evaluate("calls.filter(c => c.cmd === 'replace_selection').at(-1).args.expected") == "const total = price * count;"
+            expect(page.locator(".answer-bubble")).to_have_count(0)
+            page.evaluate(f"fireNova('nova-selection', {selected})")
+            page.get_by_role("button", name="Search", exact=True).click()
+            page.wait_for_function("calls.some(c => c.cmd === 'search_text')")
+            assert page.evaluate("calls.filter(c => c.cmd === 'search_text').at(-1).args.text") == "const total = price * count;"
+            # A selection that goes away closes the arc by itself.
+            page.evaluate(f"fireNova('nova-selection', {selected})")
+            expect(page.locator(".arc-bubble")).to_have_count(3)
+            page.evaluate("fireNova('nova-selection', null)")
+            expect(page.locator(".arc-bubble")).to_have_count(0)
+            # Esc reaches the bubble through the desktop thread; the window cannot take focus, so
+            # without that forward the key would only ever go to the app behind Nova.
+            page.evaluate(f"fireNova('nova-selection', {selected})")
+            page.get_by_role("button", name="Explain", exact=True).click()
+            expect(page.locator(".answer-text")).to_have_text("The build failed because a dependency is missing.")
+            page.evaluate("fireNova('nova-dismiss')")
+            expect(page.locator(".answer-bubble")).to_have_count(0)
+            # More appears only when the two-line clamp actually hides something.
+            page.evaluate("fireNova('nova-selection', {text: 'long text', x: 100, y: 200, width: 90, height: 18})")
+            page.get_by_role("button", name="Explain", exact=True).click()
+            more = page.get_by_role("button", name="More", exact=True)
+            expect(more).to_be_visible()
+            more.click()
+            expect(more).to_have_attribute("aria-expanded", "true")
+            expect(page.locator(".answer-text.expanded")).to_be_visible()
+            page.evaluate("fireNova('nova-dismiss')")
+            expect(page.locator(".answer-bubble")).to_have_count(0)
             page.locator(".dot-shell").dispatch_event("drop", {"dataTransfer": page.evaluate_handle("""() => {
                 const transfer = new DataTransfer(); transfer.setData('text/uri-list', 'https://example.org/docs'); return transfer;
             }""")})
@@ -206,6 +392,16 @@ def main():
             assert page.evaluate("calls.at(-1).cmd === 'begin_snip' && !calls.at(-1).args.textOnly")
             page.get_by_role("button", name="Snip text", exact=True).click()
             assert page.evaluate("calls.at(-1).cmd === 'begin_snip' && calls.at(-1).args.textOnly")
+            # A: a panel snip only attaches; the Ctrl+Alt+S snip answers without a click.
+            before = page.evaluate("calls.filter(c => c.cmd === 'ask_companion').length")
+            page.evaluate("fireNova('nova-attachment', {Ok: {name: 'Screen snip', text: '', image: {mime: 'image/png', data: 'AA=='}}})")
+            expect(page.locator(".context-image")).to_have_count(1)
+            assert page.evaluate("calls.filter(c => c.cmd === 'ask_companion').length") == before, \
+                "a panel snip must not answer itself"
+            page.evaluate("fireNova('nova-snip', {Ok: {name: 'Screen snip', text: '', image: {mime: 'image/png', data: 'AA=='}}})")
+            page.wait_for_function(f"calls.filter(c => c.cmd === 'ask_companion').length > {before}")
+            assert page.evaluate("calls.filter(c => c.cmd === 'ask_companion').at(-1).args.action") == "explain"
+            assert page.evaluate("calls.filter(c => c.cmd === 'ask_companion').at(-1).args.image.data") == "AA=="
             page.get_by_role("button", name="Share this display").click()
             expect(page.get_by_text("Display sharing on", exact=False)).to_be_visible()
             question.fill("What is on screen?")
@@ -226,10 +422,83 @@ def main():
             page.get_by_role("button", name="Approve click").click()
             expect(page.get_by_text("Action complete.", exact=False)).to_be_visible()
             assert page.evaluate("calls.find(call => call.cmd === 'perform_mouse').args.id === 5")
+            transcriptions = page.evaluate("calls.filter(c => c.cmd === 'transcribe_voice').length")
             page.evaluate("fireNova('nova-voice', true)")
             expect(page.locator(".recording-status")).to_be_visible()
+            page.wait_for_timeout(350)
             page.evaluate("fireNova('nova-voice', false)")
             expect(page.locator(".recording-status")).to_have_count(0)
+            page.wait_for_function(f"calls.filter(c => c.cmd === 'transcribe_voice').length > {transcriptions}")
+            page.wait_for_timeout(500)
+            # A quick tap switches to hands-free; a second tap or a pause sends the take.
+            page.evaluate("fireNova('nova-voice', true)")
+            page.wait_for_timeout(50)
+            page.evaluate("fireNova('nova-voice', false)")
+            expect(page.locator(".recording-status")).to_contain_text("Listening hands-free")
+            page.evaluate("fireNova('nova-voice', true)")
+            expect(page.locator(".recording-status")).to_have_count(0)
+            page.wait_for_function(f"calls.filter(c => c.cmd === 'transcribe_voice').length > {transcriptions + 1}")
+            page.wait_for_timeout(500)
+            # Spoken replies: opt-in, its own setting, and only the reply text is read aloud.
+            speak = page.get_by_role("button", name="Read replies aloud")
+            expect(speak).to_have_attribute("aria-pressed", "true")
+            speak.click()
+            assert page.evaluate("calls.filter(c => c.cmd === 'set_speech').at(-1).args.enabled") is False
+            expect(speak).to_have_attribute("aria-pressed", "false")
+            speak.click()
+            expect(speak).to_have_attribute("aria-pressed", "true")
+            spoken_before = page.evaluate("played.length")
+            question.fill("what failed?")
+            question.press("Enter")
+            page.wait_for_function("calls.some(c => c.cmd === 'speak_reply')")
+            assert "dependency" in page.evaluate("calls.filter(c => c.cmd === 'speak_reply').at(-1).args.text")
+            # Read-aloud happens once per reply, through the same element as the bubble's Speak.
+            page.wait_for_function(f"played.length > {spoken_before}")
+            assert page.evaluate("played.length") == spoken_before + 1, "one reply, one play"
+            # Sentence-streamed speech owns the reply when Rust reports `spoken`: two chunks play
+            # in order and the old full-reply command is not called a second time.
+            fallback_calls = page.evaluate("calls.filter(c => c.cmd === 'speak_reply').length")
+            stream_played = page.evaluate("played.length")
+            question.fill("stream speech")
+            question.press("Enter")
+            page.wait_for_function(f"played.length >= {stream_played + 2}")
+            assert page.evaluate("calls.filter(c => c.cmd === 'speak_reply').length") == fallback_calls
+            # The agent loop mirrors: a dim tool line while it works the notes, and a permission
+            # ask that only the user's click (or the loop's own resolution) clears. The deny is
+            # delivered to Rust while the loop is still parked, and the reply lands afterwards.
+            question.fill("slow")
+            question.press("Enter")
+            expect(page.locator(".tool-line")).to_contain_text("reading _context/index.md")
+            page.evaluate("fireNova('nova-ask', {id: 'ask-1', summary: 'overwrite summary.md?', detail: 'The file exists.'})")
+            expect(page.locator(".ask-bubble")).to_be_visible()
+            page.get_by_role("button", name="Don't allow").click()
+            assert page.evaluate("calls.filter(c => c.cmd === 'resolve_ask').at(-1).args.allow") is False
+            expect(page.get_by_text("finally done", exact=True)).to_be_visible()
+            expect(page.locator(".ask-bubble")).to_have_count(0)
+            # The Voice section: the engine selector, one notice slot, and a test that needs no reply.
+            page.get_by_role("button", name="Setup").click()
+            expect(page.get_by_label("Voice engine")).to_have_value("system")
+            assert page.locator("select[aria-label='Voice engine'] option[value='local']").is_disabled()
+            expect(page.get_by_role("button", name="Download", exact=True)).to_be_enabled()
+            # The local download is its own event and its own button; the panel never needs a Save
+            # click for it, and the engine only becomes selectable once settings.json says so.
+            page.get_by_role("button", name="Download", exact=True).click()
+            expect(page.get_by_role("button", name="50% of the model")).to_be_visible()
+            expect(page.get_by_role("button", name="100% of af_heart")).to_be_visible()
+            expect(page.get_by_role("button", name="Download", exact=True)).to_be_enabled()
+            assert page.evaluate("calls.filter(c => c.cmd === 'download_kokoro').length") == 1
+            page.get_by_label("Voice engine").select_option("local")
+            expect(page.get_by_label("Local voice")).to_have_value("af_heart")
+            page.get_by_role("button", name="Test voice").click()
+            expect(page.get_by_label("Voice engine")).to_have_value("local")
+            page.get_by_label("Voice engine").select_option("cloud")
+            expect(page.get_by_label("Cloud voice provider")).to_have_value("openai")
+            page.evaluate("fireNova('nova-speech', {engine: 'cloud', message: 'cloud voice unavailable: no OpenAI key is saved. The Windows voice read it instead.'})")
+            expect(page.locator(".voice-section [role='status']")).to_contain_text("no OpenAI key is saved")
+            page.get_by_role("button", name="Test voice").click()
+            page.wait_for_function("calls.some(c => c.cmd === 'speak_text' && c.args.text.startsWith('This is how Nova'))")
+            assert page.evaluate("calls.some(c => c.cmd === 'save_settings')"), \
+                "the test saves what is on screen, or a typed key would never be the one that speaks"
             snip = browser.new_page(viewport={"width": 400, "height": 300})
             snip.add_init_script(MOCK + """
                 window.__TAURI_INTERNALS__.metadata = { currentWindow: { label: 'snip' } };
@@ -249,11 +518,28 @@ def main():
             }
             snip.keyboard.press("Escape")
             assert snip.evaluate("calls.filter(call => call.cmd === 'finish_snip').at(-1).args.bounds") is None
+            # The per-monitor drawing surface: marks arrive projected to one monitor and fade.
+            overlay = browser.new_page(viewport={"width": 800, "height": 600})
+            overlay.on("pageerror", lambda error: errors.append(f"overlay: {error}"))
+            overlay.add_init_script(MOCK + """
+                window.__TAURI_INTERNALS__.metadata = { currentWindow: { label: 'overlay-0' } };
+            """)
+            overlay.goto(f"http://127.0.0.1:{server.server_port}")
+            overlay.wait_for_timeout(300)
+            assert overlay.evaluate("document.body.innerHTML.length") > 0, "overlay page rendered nothing"
+            if errors:
+                print("overlay errors:", errors)
+            overlay.evaluate("fireNova('nova-draw', {marks: [{kind: 'ring', x: 5000, y: 3000}, {kind: 'num', x: 7000, y: 5000, n: 2}, {kind: 'label', x: 2000, y: 8000, text: 'Save'}], ttl: 15000})")
+            expect(overlay.locator(".overlay-status")).to_have_text("3 marks")
+            overlay.evaluate("fireNova('nova-dismiss')")
+            expect(overlay.locator(".overlay-status")).to_have_text("")
             assert not errors, errors
             browser.close()
     finally:
         server.shutdown()
-    print("PASS: expansion, streaming, screen sharing, snip commands, provider tests, mouse approval, sprites, context, clipboard, settings and tasks")
+    print("PASS: expansion, streaming, selection arc, auto-answered snips, watch badge, screen sharing, "
+          "snip commands, provider tests, mouse approval, sprites, context, clipboard, custom actions, "
+          "grounding, copied screen text, settings and tasks")
 
 
 if __name__ == "__main__":

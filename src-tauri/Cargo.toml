@@ -15,10 +15,25 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon", "image-ico", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-base64 = "0.22"
-regex = "1"
-tempfile = "3"
+reqwest    = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+base64     = "0.22"
+regex      = "1"
+tempfile   = "3"
+zip        = { version = "9.9.0", default-features = false, features = ["deflate"] }
+sha2       = "0.10"
+# Local read-aloud voice. Default features off: the `g2p-espeak` feature compiles bundled
+# espeak-ng and needs CMake on PATH; the Misaki-only G2P builds with the usual toolchain and
+# covers everyday English (cmudict handles known words, unknown ones are letter-spelled).
+# Enable `features = ["g2p-espeak"]` once CMake is installed for better out-of-vocabulary
+# pronunciation. The first build downloads the ONNX Runtime binaries.
+#
+# No published kokoro-en release compiles against any current `ort` on Windows, so the crate is
+# vendored at `vendor/kokoro-en` (Apache-2.0, patches listed in its VENDOR-NOTE.md) and swapped
+# in below. Delete both when upstream catches up.
+kokoro-en  = { version = "=0.1.4", default-features = false }
+
+[patch.crates-io]
+kokoro-en = { path = "vendor/kokoro-en" }
 
 [target.'cfg(windows)'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -36,10 +51,12 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dxgi",
+  "Win32_Media_Speech",
   "Win32_System_Com",
   "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
   "Win32_System_Ole",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_System_WinRT_Direct3D11",
   "Win32_UI_Accessibility",

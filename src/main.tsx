@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { Snip } from "./Screen";
+import Overlay from "./Overlay";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
@@ -23,6 +24,9 @@ const label = (window as Window & { __TAURI_INTERNALS__?: { metadata?: unknown }
   ? getCurrentWindow().label : "main";
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    {label === "ghost" ? <InlineSuggestion /> : label === "snip" ? <Snip /> : <App />}
+    {label === "ghost" ? <InlineSuggestion />
+      : label === "snip" ? <Snip />
+      : label.startsWith("overlay-") ? <Overlay />
+      : <App />}
   </React.StrictMode>
 );

@@ -1,21 +1,37 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { playAudio, playStreamChunk, stopStream, type Speech } from "./audio";
 import { recordVoice } from "./voice";
 import { MouseControls, type ScreenImage } from "./Screen";
 import { Markdown } from "./markdown";
+import type { LucideIcon } from "lucide-react";
+// Icons are decoration; the label or aria-label beside them carries the accessible name.
+import { Icon, Sparkles, CircleHelp, Languages, SpellCheck, AlignLeft, Copy, Check, Replace, Volume2,
+  VolumeX, Pin, ChevronDown, ChevronUp, Maximize2, ArrowUp, LoaderCircle, Eye, EyeOff, ScreenShare,
+  ScreenShareOff, Crop, Type, Paperclip, Clipboard, Cpu, Cloud, Keyboard, Mic, FileText,
+  ShieldCheck, TriangleAlert, AppWindow } from "./icons";
 
 type Action = "ask" | "auto" | "explain" | "translate" | "grammar" | "summarize" | "reason";
-type Reply = { text: string; model: string; local: boolean };
+type Reply = { text: string; model: string; local: boolean; spoken: boolean };
 export type Attachment = { name: string; text: string; image?: ScreenImage };
 type Intake = { Ok: Attachment } | { Err: string };
+export type Selected = { text: string; x: number; y: number; width: number; height: number };
 
-const ACTIONS: [Action, string][] = [
-  ["explain", "Explain"], ["translate", "Translate"],
-  ["grammar", "Fix grammar"], ["summarize", "Summarize"],
+// Mirrors the request cap in screen.rs, so the panel can say when the session will stop.
+const WATCH_LIMIT = 20;
+
+// Glyphs on purpose: four labels at 11px would wrap the row, and a title names each one.
+const ACTIONS: [Action, string, LucideIcon][] = [
+  ["explain", "Explain", CircleHelp], ["translate", "Translate", Languages],
+  ["grammar", "Fix grammar", SpellCheck], ["summarize", "Summarize", AlignLeft],
 ];
 
-export function useCompanion(onOpen: (compact?: boolean) => void) {
+// A chip the user wrote in Setup. It rides the ordinary ask path, so nothing here knows what
+// the instruction means — only which text to send.
+export type CustomAction = { label: string; prompt: string };
+
+export function useCompanion(onOpen: (compact?: boolean) => void, customActions: CustomAction[] = []) {
   const [prompt, setPrompt] = useState("");
   const [context, setContext] = useState("");
   const [name, setName] = useState("");
@@ -28,12 +44,37 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
   const [working, setWorking] = useState(false);
   const [action, setAction] = useState<Action>("ask");
   const [recording, setRecording] = useState(false);
+  const [handsFree, setHandsFree] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [sharedName, setSharedName] = useState("");
   const [screenChanging, setScreenChanging] = useState(false);
   const screenVersion = useRef(0);
-  const [selection, setSelection] = useState<string | null>(null);
+  const [selection, setSelection] = useState<Selected | null>(null);
+  // The answer bubble: one or two lines, quick actions, gone on its own unless you keep it.
+  const [bubble, setBubble] = useState<
+    { text: string; source: string; pinned: boolean; wide: boolean; failed: boolean; copied: boolean } | null
+  >(null);
+  const [bubbleHover, setBubbleHover] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
+  const bubbleText = useRef<HTMLDivElement | null>(null);
+  // "Watch" session: Rust owns the loop and the caps, so this only mirrors its events.
+  const [watch, setWatch] = useState<{ state: string; requests: number } | null>(null);
+  // Read-aloud is opt-in; Rust re-checks the saved flag, so a stale panel cannot make it talk.
+  const [speaks, setSpeaks] = useState(false);
+  const speaksNow = useRef(false);
+  // Rust assigns the id and announces it with the first streamed delta; chunks from any other
+  // reply are stale and never reach the sequencer.
+  const speechNow = useRef<number | null>(null);
+  const [notes, setNotes] = useState<string[]>([]);
   const [notice, setNotice] = useState("");
+  // Agent-loop mirrors: Rust owns the loop, the panel only shows what it is doing and answers
+  // its permission asks. A stale panel cannot grant anything — the loop waits on Rust's map.
+  const [toolLine, setToolLine] = useState("");
+  const [permission, setPermission] = useState<{ id: string; summary: string; detail: string } | null>(null);
+  // What the next request is grounded in. Rust decides whether there is anything to show, so a
+  // stale panel cannot display a window title the request would not send.
+  const [grounding, setGrounding] = useState("");
   const [tools, setTools] = useState(false);
   const [pid, setPid] = useState("");
   const [download, setDownload] = useState("");
@@ -46,6 +87,9 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
   const voiceContext = useRef("");
   const scrollPosition = useRef(0);
   const submit = useRef<(text: string, context: string) => void>(() => {});
+  // A snip started from the global hotkey answers itself; a ref keeps the listener below from
+  // being re-subscribed every time the palette changes.
+  const autoExplain = useRef<(attachment: Attachment) => void>(() => {});
 
   const attach = useCallback((payload: Intake) => {
     onOpen();
@@ -81,8 +125,40 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
       requestAnimationFrame(() => input.current?.focus());
     });
     void subscribe<Intake>("nova-attachment", attach);
+    // Ctrl+Alt+S sends the crop here instead: attach it and answer without a click.
+    void subscribe<Intake>("nova-snip", (payload) => {
+      if ("Ok" in payload) {
+        onOpen();
+        autoExplain.current(payload.Ok);
+      } else {
+        setError(payload.Err);
+      }
+    });
     void subscribe<Intake>("nova-inspect", attach);
-    void subscribe<string | null>("nova-selection", setSelection);
+    void subscribe<Selected | null>("nova-selection", setSelection);
+    void invoke<boolean>("speech_enabled").then((enabled) => {
+      if (disposed) return;
+      setSpeaks(enabled);
+      speaksNow.current = enabled;
+    }, () => {});
+    void invoke<string>("live_state").then((state) => {
+      if (!disposed) setGrounding(state);
+    }, () => {});
+    void subscribe<{ state: string; requests: number }>("nova-watch", setWatch);
+    // Esc arrives from the desktop thread: the window is never focusable, so it cannot see the key.
+    void subscribe("nova-dismiss", () => {
+      setBubble(null);
+      setSelection(null);
+    });
+    void subscribe<string>("nova-watch-note", (note) => setNotes((all) => [...all, note]));
+    void subscribe<{ name: string; summary: string }>("nova-tool", (event) => setToolLine(event.summary));
+    void subscribe<{ id: number; text: string }>("nova-reply", (event) => {
+      speechNow.current = event.id;
+    });
+    void subscribe<{ id: number; seq: number; mime: string; base64: string }>("nova-speech-chunk", (event) => {
+      if (speechNow.current === event.id) playStreamChunk(event);
+    });
+    void subscribe<{ id: string; summary: string; detail: string }>("nova-ask", setPermission);
     void subscribe<string>("nova-process", setNotice);
     void subscribe<string>("nova-desktop-error", (message) => {
       setNotice(message);
@@ -90,35 +166,64 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
     void subscribe<Intake>("nova-voice-context", (payload) => {
       if ("Ok" in payload) voiceContext.current = payload.Ok.text;
     });
+    let handsFreeTake = false;
+    let voiceStartedAt = 0;
+    const finishVoice = () => {
+      const voice = pendingVoice;
+      if (!voice || transcribing) return;
+      pendingVoice = undefined;
+      handsFreeTake = false;
+      transcribing = true;
+      setRecording(false);
+      setHandsFree(false);
+      const screen = voiceContext.current;
+      onOpen();
+      void voice.then(async (session) => {
+        const wav = await session.stop();
+        if (disposed) return;
+        const text = await invoke<string>("transcribe_voice", { wav });
+        if (!disposed) submit.current(text, screen);
+      }).catch((error) => { if (!disposed) setError(String(error)); })
+        .finally(() => {
+          transcribing = false;
+          if (!disposed) setRecording(false);
+        });
+    };
     void subscribe<boolean>("nova-voice", (down) => {
-      if (down && !pendingVoice && !transcribing && !inFlight.current) {
+      if (down) {
+        // Opening the microphone always interrupts Nova, even when a reply is still in flight.
+        speechNow.current = null;
+        stopStream();
+        void invoke("stop_speaking").catch(() => {});
+      }
+      if (down && pendingVoice && handsFreeTake) {
+        finishVoice();
+      } else if (down && !pendingVoice && !transcribing && !inFlight.current) {
         voiceContext.current = "";
+        handsFreeTake = false;
+        voiceStartedAt = performance.now();
+        setHandsFree(false);
         setRecording(true);
-        pendingVoice = recordVoice();
-        void pendingVoice.catch((error) => {
-          if (disposed) return;
+        const recording = recordVoice({
+          onSilence: () => { if (handsFreeTake) finishVoice(); },
+        });
+        pendingVoice = recording;
+        void recording.catch((error) => {
+          if (disposed || pendingVoice !== recording) return;
           pendingVoice = undefined;
+          handsFreeTake = false;
           setRecording(false);
+          setHandsFree(false);
           setError(String(error));
           onOpen();
         });
-      } else if (!down && pendingVoice) {
-        const voice = pendingVoice;
-        pendingVoice = undefined;
-        transcribing = true;
-        setRecording(false);
-        const screen = voiceContext.current;
-        onOpen();
-        void voice.then(async (session) => {
-          const wav = await session.stop();
-          if (disposed) return;
-          const text = await invoke<string>("transcribe_voice", { wav });
-          if (!disposed) submit.current(text, screen);
-        }).catch((error) => { if (!disposed) setError(String(error)); })
-          .finally(() => {
-            transcribing = false;
-            if (!disposed) setRecording(false);
-          });
+      } else if (!down && pendingVoice && !handsFreeTake) {
+        if (performance.now() - voiceStartedAt < 300) {
+          handsFreeTake = true;
+          setHandsFree(true);
+        } else {
+          finishVoice();
+        }
       }
     });
     return () => {
@@ -128,15 +233,23 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
     };
   }, [attach, onOpen]);
 
-  const ask = useCallback(async (selected: Action = action, question = prompt, supplied = context, picture = image ?? null) => {
+  // `open` is false for the arc: an answer picked there stays in the bubble instead of expanding
+  // the panel over the text you were reading.
+  const ask = useCallback(async (selected: Action = action, question = prompt, supplied = context, picture = image ?? null, open = true) => {
     if (inFlight.current || (!question.trim() && !supplied.trim() && !picture)) return;
-    onOpen();
+    if (open) onOpen();
     inFlight.current = true;
     setBusy(true);
     setWorking(selected !== "ask" && selected !== "auto" && selected !== "reason");
     setError("");
     setReply(null);
     setPartial("");
+    setToolLine("");
+    setPermission(null);
+    speechNow.current = null;
+    stopStream();
+    // Refresh what this answer will be grounded in, so the line matches the request in flight.
+    void invoke<string>("live_state").then(setGrounding, () => {});
     const chunks = new Channel<string>();
     chunks.onmessage = (text) => setPartial((previous) => previous + text);
     try {
@@ -147,9 +260,20 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
         if (!frame.image) throw new Error("The shared display returned no image.");
         picture = frame.image;
       }
-      setReply(await invoke<Reply>("ask_companion", { action: selected, prompt: question, context: supplied, image: picture, chunks }));
+      const answer = await invoke<Reply>("ask_companion", { action: selected, prompt: question, context: supplied, image: picture, chunks });
+      setReply(answer);
+      setBubble((current) => current && { ...current, text: answer.text, wide: /\`\`\`|\n\s*\|/.test(answer.text) });
+      // Fire and forget: a missing voice or device costs the audio, never the answer. A cloud
+      // voice comes back as audio for the element here; the system voice has already spoken.
+      if (speaksNow.current && !answer.spoken) {
+        void invoke<Speech | null>("speak_reply", { text: answer.text }).then(playAudio).catch(() => {});
+      }
     } catch (e) {
+      speechNow.current = null;
+      stopStream();
+      void invoke("stop_speaking").catch(() => {});
       setError(String(e));
+      setBubble((current) => current && { ...current, text: String(e), failed: true });
     } finally {
       inFlight.current = false;
       setBusy(false);
@@ -157,6 +281,26 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
       chunks.onmessage = () => {};
     }
   }, [action, prompt, context, image, onOpen, sharing]);
+
+  // Stays while you hover it or pin it; otherwise it leaves on its own.
+  useEffect(() => {
+    if (!bubble || bubble.pinned || bubbleHover || busy) return;
+    const timer = window.setTimeout(() => setBubble(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [bubble, bubbleHover, busy]);
+
+  // "More" only when the two-line clamp actually hides something.
+  useEffect(() => {
+    const element = bubbleText.current;
+    if (!element || expanded) return;
+    setOverflowing(element.scrollHeight > element.clientHeight + 1);
+  }, [bubble, expanded]);
+
+  // The loop resolves every ask (allow, deny, or its own timeout) before the answer lands, so a
+  // bubble that outlives the request is stale by definition.
+  useEffect(() => {
+    if (!busy) setPermission(null);
+  }, [busy]);
 
   useEffect(() => {
     submit.current = (text, screen) => {
@@ -169,24 +313,38 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
       }
       void ask("ask", text, screen || context, screen ? null : image ?? null);
     };
+    autoExplain.current = (attachment) => {
+      setContext(attachment.text);
+      setName(attachment.name);
+      setImage(attachment.image);
+      setShowContext(true);
+      void ask("explain", "", attachment.text, attachment.image ?? null);
+    };
   }, [ask, context, image]);
 
   const palette = <form className="command-pill" onSubmit={(e) => { e.preventDefault(); void ask(); }}>
-        <span aria-hidden="true">✦</span>
+        <Icon icon={Sparkles} size={14} className="pill-icon" />
         <input ref={input} autoFocus aria-label="Question or instruction" maxLength={8192}
           placeholder="Ask anything, right here…" value={prompt}
           onChange={(e) => setPrompt(e.target.value)} disabled={busy} />
         <button className="send" type="submit" disabled={busy || (!prompt.trim() && !context.trim() && !image)}
-          aria-label="Send question">{busy ? "…" : "↑"}</button>
+          aria-label="Send question" title="Send">
+          <Icon icon={busy ? LoaderCircle : ArrowUp} size={15} className={busy ? "spin" : undefined} />
+        </button>
       </form>;
 
   const content = (
     <section className="companion" aria-label="Ask NovaStars" aria-busy={busy}>
       {palette}
-      {recording && <div className="recording-status" role="status">
-        <span className="recording-dot" aria-hidden="true" />Recording — release to send
+      {/* One line, dim: what this request is grounded in. Rust sends "" when you turn it off. */}
+      {grounding && <div className="grounding" title={grounding}>
+        <Icon icon={AppWindow} size={11} /><span>Grounded in {grounding}</span>
       </div>}
-      <div className="screen-controls" aria-label="Screen tools">
+      {recording && <div className="recording-status" role="status">
+        <span className="recording-dot" aria-hidden="true" />
+        {handsFree ? "Listening hands-free — pause or tap to send" : "Recording — release to send"}
+      </div>}
+      <div className="screen-controls" role="toolbar" aria-label="Screen tools">
         {!sharing && <button className="ghost" disabled={screenChanging || busy} onClick={() => {
           setScreenChanging(true);
           void invoke<string | null>("share_window").then((name) => {
@@ -196,13 +354,23 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
               setSharing(true);
             }
           }, (error) => setError(String(error))).finally(() => setScreenChanging(false));
-        }}>Share a window</button>}
+        }}><Icon icon={Maximize2} />Share a window</button>}
         <button className="ghost" disabled={busy} onClick={() => {
           void invoke("begin_snip", { textOnly: false }).catch((error) => setError(String(error)));
-        }}>Snip image</button>
+        }}><Icon icon={Crop} />Snip image</button>
         <button className="ghost" disabled={busy} onClick={() => {
           void invoke("begin_snip", { textOnly: true }).catch((error) => setError(String(error)));
-        }}>Snip text</button>
+        }}><Icon icon={Type} />Snip text</button>
+        {/* No model and no upload: this reads the display under the pointer and copies it. */}
+        <button className="ghost copy-screen-text" disabled={busy} onClick={() => {
+          void invoke<string>("copy_screen_text")
+            .then((count) => setNotice(`Copied ${count} characters`), (error) => setError(String(error)));
+        }}><Icon icon={Clipboard} />Copy text</button>
+        <button className="ghost watch-toggle" aria-pressed={watch?.state === "watching"} disabled={busy} onClick={() => {
+          void invoke("watch_screen", { enabled: watch?.state !== "watching" })
+            .catch((error) => setError(String(error)));
+        }}><Icon icon={watch?.state === "watching" ? EyeOff : Eye} />
+          {watch?.state === "watching" ? "Stop watching" : "Watch"}</button>
         <button className="ghost share-toggle" aria-pressed={sharing} disabled={screenChanging} onClick={() => {
           const enabled = !sharing;
           screenVersion.current++;
@@ -212,7 +380,8 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
             setSharedName("");
           }, (error) => setError(String(error)))
             .finally(() => setScreenChanging(false));
-        }}>{sharing ? "Stop sharing" : "Share this display"}</button>
+        }}><Icon icon={sharing ? ScreenShareOff : ScreenShare} />
+          {sharing ? "Stop sharing" : "Share this display"}</button>
       </div>
       {sharing && <div className="sharing-status" role="status">
         {sharedName ? `Sharing ${sharedName}` : "Display sharing on"}
@@ -226,8 +395,14 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
           <option value="auto">Auto · may use cloud</option>
           <option value="reason">Cloud · reasoning / code</option>
         </select>
+        <button className="ghost speak-toggle" aria-pressed={speaks} disabled={busy} onClick={() => {
+          const enabled = !speaks;
+          setSpeaks(enabled);
+          speaksNow.current = enabled;
+          void invoke("set_speech", { enabled }).catch((error) => setError(String(error)));
+        }}><Icon icon={speaks ? Volume2 : VolumeX} />Read replies aloud</button>
         <button className="ghost" onClick={() => setShowContext(!showContext)} aria-expanded={showContext}>
-          {context || image ? "Context •" : "+ Context"}
+          <Icon icon={Paperclip} />{context || image ? "Context •" : "Context"}
         </button>
       </div>
       {showContext && <div className="context-editor">
@@ -240,23 +415,62 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
           onChange={(e) => { setContext(e.target.value); setName(""); }}
           placeholder="Paste text or drop a text file, image, or link." />
       </div>}
-      {(!!context.trim() || !!image) && <div className="quick-actions" aria-label="Quick actions">
-        {ACTIONS.map(([value, label]) => <button key={value} className="secondary" disabled={busy}
-          onClick={() => void ask(value)}>{label}</button>)}
+      {(!!context.trim() || !!image) && <div className="quick-actions" role="group" aria-label="Quick actions">
+        {/* Glyphs with an aria-label each: four words would wrap this row at 360px. */}
+        {ACTIONS.map(([value, label, glyph]) => <button key={value} className="quick" disabled={busy}
+          onClick={() => void ask(value)} aria-label={label} title={label}>
+          <Icon icon={glyph} size={14} /></button>)}
+        {/* The user's own chips sit in the same row: they act on the context, so they hide with it. */}
+        {customActions.map((action) => <button key={action.label + action.prompt} className="quick custom" disabled={busy}
+          onClick={() => void ask("ask", action.prompt)} aria-label={action.label} title={action.label}>
+          {action.label}</button>)}
       </div>}
       <div className="companion-output" aria-live="polite" aria-atomic="true">
         {recording ? <p className="thinking-label">Listening…</p>
-          : busy ? partial ? <Markdown className="reply-text" text={partial} /> : <p className="thinking-label">Nova is thinking…</p>
+          : busy ? <>
+            {toolLine && <p className="tool-line" role="status"><Icon icon={FileText} />{toolLine}</p>}
+            {partial ? <Markdown className="reply-text" text={partial} /> : !toolLine && <p className="thinking-label">Nova is thinking…</p>}
+          </>
           : reply ? <><Markdown className="reply-text" text={reply.text} />
-            <div className="reply-source">{reply.local ? "Local" : "Cloud"} · {reply.model}</div></>
-          : <p className="companion-hint">A little help, wherever you work.<br />
-            <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd> to summon Nova.<br />
-            Hold <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>V</kbd> to talk.<br />
-            Drop a text file onto Nova to add context.</p>}
+            <div className="reply-source"><Icon icon={reply.local ? Cpu : Cloud} />{reply.local ? "Local" : "Cloud"} · {reply.model}</div></>
+          : <p className="companion-hint">
+            <span><Icon icon={Sparkles} />A little help, wherever you work.</span>
+            <span><Icon icon={Keyboard} /><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> to summon Nova</span>
+            <span><Icon icon={Mic} />Hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd> to talk</span>
+            <span><Icon icon={FileText} />Drop a text file onto Nova to add context</span>
+          </p>}
       </div>
-      {error && <div className="error" role="alert">{error}</div>}
-      {notice && <div className="nova-notice" role="status">{notice} <button className="ghost" onClick={() => setNotice("")}>Dismiss</button></div>}
-      <button className="ghost tools-toggle" aria-expanded={tools} onClick={() => setTools(!tools)}>Clipboard &amp; watches</button>
+      {permission && <div className="ask-bubble" role="alertdialog" aria-label="Nova asks for permission">
+        <Icon icon={ShieldCheck} />
+        <div className="ask-text">
+          <strong>{permission.summary}</strong>
+          {permission.detail && permission.detail !== permission.summary && <span>{permission.detail}</span>}
+        </div>
+        <div className="ask-actions">
+          <button className="secondary" onClick={() => {
+            void invoke("resolve_ask", { id: permission.id, allow: true }).catch(() => {});
+            setPermission(null);
+          }}>Allow</button>
+          <button className="ghost" onClick={() => {
+            void invoke("resolve_ask", { id: permission.id, allow: false }).catch(() => {});
+            setPermission(null);
+          }}>Don't allow</button>
+        </div>
+      </div>}
+      {(watch || notes.length > 0) && <div className="watch-feed" aria-live="polite">
+        {watch && <div className="watch-status">
+          {watch.state === "watching" ? "Watching" : "Watch stopped"} · {watch.requests}/{WATCH_LIMIT} · local model only
+        </div>}
+        {notes.map((note, index) => <div key={index} className="watch-note"><Markdown text={note} /></div>)}
+      </div>}
+      {error && <div className="error" role="alert"><Icon icon={TriangleAlert} /><span>{error}</span></div>}
+      {notice && <div className="nova-notice" role="status">
+        <Icon icon={Clipboard} /><span>{notice}</span>
+        <button className="ghost" onClick={() => setNotice("")}>Dismiss</button>
+      </div>}
+      <button className="ghost tools-toggle" aria-expanded={tools} onClick={() => setTools(!tools)}>
+        <Icon icon={Clipboard} />Clipboard &amp; watches
+      </button>
       {tools && <div className="desktop-tools">
         <form onSubmit={(e) => {
           e.preventDefault();
@@ -300,12 +514,62 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
           </form>
         </>}
       </div>}
-      <div className="privacy-note">{action === "reason"
-        ? "Cloud mode sends your question and attached context to your configured provider."
-        : action === "auto" ? "Auto can send complex text requests to the cloud. Image requests stay local."
-        : "Questions and quick actions use local Ollama. No automatic cloud fallback."}</div>
+      <div className="privacy-note">
+        <Icon icon={ShieldCheck} />
+        <span>{action === "reason"
+          ? "Cloud mode sends your question and attached context to your configured provider."
+          : action === "auto" ? "Auto can send complex text requests to the cloud. Image requests stay local."
+          : "Questions and quick actions use local Ollama. No automatic cloud fallback."}</span>
+      </div>
       <MouseControls disabled={busy || recording} />
     </section>
+  );
+  const bubbleView = bubble && (
+    <div
+      className={`answer-bubble${bubble.wide ? " wide" : ""}${bubble.pinned ? " pinned" : ""}${bubble.failed ? " failed" : ""}`}
+      role="group"
+      aria-label="Nova's answer"
+      onPointerEnter={() => setBubbleHover(true)}
+      onPointerLeave={() => setBubbleHover(false)}
+    >
+      {bubble.text
+        ? <div ref={bubbleText} className={`answer-text${expanded ? " expanded" : ""}`}>{bubble.text}</div>
+        : <div className="thinking-dots" role="status" aria-label="Nova is thinking">
+          <span /><span /><span />
+        </div>}
+      {!!bubble.text && <div className="answer-actions">
+        <button className="ghost" onClick={() => {
+          // The bubble has to say it worked: the panel's notice is not on screen here.
+          void invoke("clipboard_copy", { text: bubble.text, format: "plain", pattern: "" }).then(() => {
+            setBubble((current) => current && { ...current, copied: true });
+            window.setTimeout(() => setBubble((current) => current && { ...current, copied: false }), 1500);
+          }, (error) => setError(String(error)));
+        }} aria-label={bubble.copied ? "Copied" : "Copy"} title={bubble.copied ? "Copied" : "Copy"}>
+          <Icon icon={bubble.copied ? Check : Copy} size={12} />
+        </button>
+        <button className="ghost" onClick={() => {
+          void invoke("replace_selection", { expected: bubble.source, text: bubble.text })
+            .then(() => setBubble(null), (error) => setError(String(error)));
+        }} aria-label="Replace" title="Type this over the selection"><Icon icon={Replace} size={12} /></button>
+        <button className="ghost" onClick={() => {
+          void invoke<Speech | null>("speak_text", { text: bubble.text })
+            .then(playAudio, (error) => setError(String(error)));
+        }} aria-label="Speak" title="Read it aloud"><Icon icon={Volume2} size={12} /></button>
+        <button className="ghost" aria-pressed={bubble.pinned} aria-label="Pin" title={bubble.pinned ? "Let it close" : "Keep it open"}
+          onClick={() => setBubble((current) => current && { ...current, pinned: !current.pinned })}>
+          <Icon icon={Pin} size={12} />
+        </button>
+        {(overflowing || expanded) && <button className="ghost" aria-expanded={expanded} aria-label="More"
+          title={expanded ? "Show less" : "Show more"} onClick={() => setExpanded(!expanded)}>
+          <Icon icon={expanded ? ChevronUp : ChevronDown} size={12} />
+        </button>}
+        {bubble.text.length > 600 && <button className="ghost" aria-label="Panel" title="Open the panel"
+          onClick={() => {
+            setBubble(null);
+            onOpen();
+          }}><Icon icon={Maximize2} size={12} /></button>}
+      </div>}
+    </div>
   );
   const cycleClipboard = async (direction: number) => {
     onOpen();
@@ -321,23 +585,28 @@ export function useCompanion(onOpen: (compact?: boolean) => void) {
       setError(String(error));
     }
   };
-  const selectionActions = ACTIONS.filter(([action]) => {
-    const text = selection ?? "";
-    const code = /[{};]|=>|\b(fn|def|const|import)\b/.test(text);
-    if (action === "explain") return code || text.length < 160;
-    if (action === "summarize") return text.length >= 160;
-    if (action === "grammar") return !code && /\p{L}+\s+\p{L}+/u.test(text);
-    return !code && /\p{L}/u.test(text);
-  });
-  const runSelection = (action: Action) => {
+  // Fixed on purpose: these three work on any selection, and Search never reaches a model.
+  const selectionActions: [Action | "search", string][] = [
+    ["translate", "Translate"], ["search", "Search"], ["explain", "Explain"],
+  ];
+  const runSelection = (action: Action | "search") => {
     if (!selection || inFlight.current) return;
-    setContext(selection);
+    if (action === "search") {
+      void invoke("search_text", { text: selection.text }).catch((error) => setError(String(error)));
+      setSelection(null);
+      return;
+    }
+    const text = selection.text;
+    setContext(text);
     setName("Selected text");
     setImage(undefined);
     setShowContext(true);
+    setBubble({ text: "", source: text, pinned: false, wide: false, failed: false, copied: false });
+    setExpanded(false);
     setSelection(null);
-    void ask(action, "", selection, null);
+    void ask(action, "", text, null, false);
   };
-  return { content, palette, busy, working, recording, sharing, error, ready: reply !== null, notice,
-    attach, selection, selectionActions, runSelection, dismissSelection: () => setSelection(null), cycleClipboard };
+  return { content, palette, bubble, bubbleView, busy, working, recording, sharing, error, ready: reply !== null,
+    notice, attach, watch, selection, selectionActions, runSelection,
+    dismissSelection: () => setSelection(null), cycleClipboard };
 }

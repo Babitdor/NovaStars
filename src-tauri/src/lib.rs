@@ -7,24 +7,49 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager};
 
+// Tauri's Windows resource carries the comctl32 v6 activation manifest. `tauri-build` links it
+// into binaries only; the lib test harness needs the same resource or it binds comctl32 5.82 and
+// dies before `main` on v6-only imports such as `TaskDialogIndirect`.
+#[cfg(all(windows, test))]
+#[link(name = "resource", kind = "static")]
+extern "C" {}
+
+mod agent;
+mod brain;
 mod companion;
 #[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod kokoro;
+#[cfg(windows)]
+mod kokoro_install;
 mod links;
 mod llm;
 mod motion;
 #[cfg(windows)]
 mod perception;
+mod safety;
 #[cfg(windows)]
 mod screen;
 mod tasks;
+#[cfg(windows)]
+mod screen_tools;
+mod tools;
+#[cfg(windows)]
+mod tts;
 mod voice;
+mod whisper_install;
 #[cfg(windows)]
 mod window_capture;
 
 #[cfg(windows)]
 #[derive(Default)]
 struct PreviousForeground(std::sync::atomic::AtomicIsize);
+
+/// Confirmations the agent is waiting on: the loop parks on a channel and the panel's
+/// Allow/Don't-allow click resolves it. A parked ask that is never answered expires in the loop.
+#[derive(Default)]
+struct PendingAsks(Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<bool>>>);
 
 use tasks::{TaskState, TaskStep};
 
@@ -78,7 +103,8 @@ mod follow {
         MONITOR_DEFAULTTOPRIMARY,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_LBUTTON, VK_SPACE,
+        GetAsyncKeyState, RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_LBUTTON, VK_S,
+        VK_SPACE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetForegroundWindow, GetWindowRect, PeekMessageW, SetWindowPos, MSG,
@@ -154,6 +180,22 @@ mod follow {
                 "Ctrl+Alt+Space is already in use. Click Nova to open it.",
             );
         }
+        // A second chord, serviced by the same message loop, so a snip can start even when
+        // Nova is hidden. The id comes back in WM_HOTKEY, which is how the loop tells them apart.
+        let snip_hotkey = unsafe {
+            RegisterHotKey(
+                None,
+                72,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(VK_S.0),
+            )
+        };
+        if snip_hotkey.is_err() {
+            let _ = window.emit(
+                "nova-desktop-error",
+                "Ctrl+Alt+S is already in use. Snip from the panel instead.",
+            );
+        }
         let mut last_point = POINT::default();
         let mut last_moved = Instant::now();
         let mut dock_until = Instant::now();
@@ -169,9 +211,22 @@ mod follow {
             let dt = now.duration_since(last_frame).as_secs_f64();
             last_frame = now;
             let mut message = MSG::default();
-            let summon = hotkey.is_ok()
+            let pressed = if (hotkey.is_ok() || snip_hotkey.is_ok())
                 && unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }
-                    .as_bool();
+                    .as_bool()
+            {
+                message.wParam.0 as i32
+            } else {
+                0
+            };
+            let summon = hotkey.is_ok() && pressed == 70;
+            // Handled before the hidden-window bail-out below: the whole point of this chord is
+            // that it works without opening the panel first.
+            if snip_hotkey.is_ok() && pressed == 72 {
+                // A capture takes tens of milliseconds; the follow loop must not stall on it.
+                let app = window.app_handle().clone();
+                std::thread::spawn(move || crate::screen::snip_hotkey(&app));
+            }
             let foreground = unsafe { GetForegroundWindow() };
             if !foreground.is_invalid() && foreground != hwnd {
                 previous.0.store(foreground.0 as isize, Ordering::Release);
@@ -504,6 +559,19 @@ fn current_settings(app: &AppHandle) -> llm::Settings {
     settings
 }
 
+/// What a request is grounded in: the app and window in front plus the local time. Empty when
+/// the user turned it off, which is also what a machine without a desktop gets. In Cloud mode
+/// that window title leaves the machine — that is the trade grounding is, so the panel shows the
+/// same line it sends and the switch below turns both off at once.
+fn grounding(settings: &llm::Settings) -> String {
+    #[cfg(windows)]
+    if settings.grounding {
+        return desktop::live_state();
+    }
+    let _ = settings;
+    String::new()
+}
+
 fn update_task(app: &AppHandle, f: impl FnOnce(&mut TaskState)) -> Result<TaskState, String> {
     let shared = app.state::<SharedStore>();
     let mut store = shared.lock().unwrap();
@@ -632,6 +700,13 @@ fn load_settings(app: AppHandle) -> llm::Settings {
     current_settings(&app)
 }
 
+/// The line the panel shows under the palette. The switch is checked here as well as in
+/// `ask_companion`, so the panel can never display a window title a request would not send.
+#[tauri::command]
+fn live_state(app: AppHandle) -> String {
+    grounding(&current_settings(&app))
+}
+
 /// Endpoint/model defaults for the settings popover, so the frontend doesn't
 /// keep its own copy of them.
 #[tauri::command]
@@ -642,6 +717,9 @@ fn provider_defaults(provider: llm::Provider) -> llm::Settings {
 /// Settings (including the API key) stay in app_data_dir, never in the repo.
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: llm::Settings) -> Result<(), String> {
+    // Hand-edited files come through here too, so this is where a custom action gets trimmed
+    // and capped: the panel must not be the only guard on what a chip may say.
+    let settings = settings.sanitized();
     companion::route(&settings, companion::Action::Ask)?;
     if !settings.whisper_model.trim().is_empty()
         && !std::path::Path::new(settings.whisper_model.trim()).is_file()
@@ -656,6 +734,82 @@ fn save_settings(app: AppHandle, settings: llm::Settings) -> Result<(), String> 
         desktop::configure_voice(&spoken);
     }
     Ok(())
+}
+
+/// Read-aloud is a setting of its own, so the panel can flip it without opening Setup.
+#[tauri::command]
+fn speech_enabled(app: AppHandle) -> bool {
+    current_settings(&app).speak_replies
+}
+
+#[tauri::command]
+fn set_speech(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = current_settings(&app);
+    settings.speak_replies = enabled;
+    write_atomic(settings_path(&app)?, &settings)
+}
+
+/// Silence on the Rust side: stop the sentence-streamed speaker and purge SAPI. The renderer
+/// calls its own `stopStream` alongside this command.
+#[tauri::command]
+fn stop_speaking() {
+    #[cfg(windows)]
+    tts::stop_streaming();
+}
+
+/// The panel asks for this after a reply that did not use streaming speech; the flag is checked
+/// here so a stale panel cannot make Nova talk. A streaming speaker reports ownership in `Reply`,
+/// even when it had no speakable sentences or was interrupted, so this fallback cannot double-speak.
+#[cfg(windows)]
+#[tauri::command]
+async fn speak_reply(app: AppHandle, text: String) -> Result<Option<tts::Audio>, String> {
+    let settings = current_settings(&app);
+    if !settings.speak_replies {
+        return Ok(None);
+    }
+    spoken(&app, text, settings).await
+}
+
+/// The bubble's Speak button is an explicit click, so it does not wait for the opt-in flag.
+#[cfg(windows)]
+#[tauri::command]
+async fn speak_text(app: AppHandle, text: String) -> Result<Option<tts::Audio>, String> {
+    spoken(&app, text, current_settings(&app)).await
+}
+
+/// One dispatcher for both entry points. Cloud and local audio comes back for the renderer to
+/// play; when an engine cannot speak, `tts` has already used the Windows voice and says why on
+/// `nova-speech`, and `None` means there is nothing left to play.
+#[cfg(windows)]
+async fn spoken(
+    app: &AppHandle,
+    text: String,
+    settings: llm::Settings,
+) -> Result<Option<tts::Audio>, String> {
+    if text.len() > 8192 {
+        return Err("That text is too long to read aloud.".into());
+    }
+    let engine = settings.voice_engine;
+    // Both the first start of the system voice and the HTTP round trip block.
+    let (speech, notice) =
+        tauri::async_runtime::spawn_blocking(move || tts::speak(&text, &settings))
+            .await
+            .map_err(|error| error.to_string())?;
+    if let Some(message) = notice {
+        // The system voice is the last resort: its failure is what the caller has always shown as
+        // an error, and only a fallback is news the panel has to explain inline.
+        if engine == llm::VoiceEngine::System {
+            return Err(message);
+        }
+        let _ = app.emit(
+            "nova-speech",
+            serde_json::json!({ "engine": engine, "message": message }),
+        );
+    }
+    Ok(match speech {
+        tts::Speech::Audio(audio) => Some(audio),
+        tts::Speech::System => None,
+    })
 }
 
 #[tauri::command]
@@ -673,8 +827,10 @@ async fn test_provider(settings: llm::Settings, cloud: bool) -> Result<companion
             action,
             "Reply with exactly: Nova ready",
             "",
+            "",
             None,
             Some(&delta),
+            &agent::Hooks::none(),
         )
     })
     .await
@@ -691,14 +847,122 @@ async fn ask_companion(
     chunks: tauri::ipc::Channel<String>,
 ) -> Result<companion::Reply, String> {
     let settings = current_settings(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        let send = |text: &str| {
-            let _ = chunks.send(text.to_owned());
-        };
-        companion::answer_with(&settings, action, &prompt, &context, image, Some(&send))
+    // Read once, here: the window in front is only true for the moment of the request, and
+    // `answer_with` stays a pure prompt builder that any machine can test.
+    let ground = grounding(&settings);
+    let (mut reply, spoke) = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+            static NEXT_SPEECH: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT_SPEECH.fetch_add(1, AtomicOrdering::Relaxed);
+            let mut speaker = tts::start_streaming(&app, Some(id), &settings);
+            let active_speaker = speaker.as_ref();
+            let send = {
+                let app = app.clone();
+                move |text: &str| {
+                    let _ = chunks.send(text.to_owned());
+                    let _ = app.emit("nova-reply", serde_json::json!({ "id": id, "text": text }));
+                    if let Some(speaker) = active_speaker {
+                        speaker.feed(text);
+                    }
+                }
+            };
+            let on_tool = |name: &str, summary: &str| {
+                let _ = app.emit("nova-tool", serde_json::json!({ "name": name, "summary": summary }));
+            };
+            let confirm = |summary: &str, detail: &str| confirm_with_user(&app, summary, detail);
+            let answer = companion::answer_with(
+                &settings, action, &prompt, &context, &ground, image, Some(&send), &agent::Hooks {
+                    app: Some(&app),
+                    on_tool: Some(&on_tool),
+                    confirm: Some(&confirm),
+                },
+            )?;
+            let spoke = speaker.as_mut().map(|speaker| speaker.finish()).unwrap_or(false);
+            Ok::<_, String>((answer, spoke))
+        }
+        #[cfg(not(windows))]
+        {
+            let send = |text: &str| { let _ = chunks.send(text.to_owned()); };
+            let on_tool = |name: &str, summary: &str| {
+                let _ = app.emit("nova-tool", serde_json::json!({ "name": name, "summary": summary }));
+            };
+            let confirm = |summary: &str, detail: &str| confirm_with_user(&app, summary, detail);
+            let answer = companion::answer_with(
+                &settings, action, &prompt, &context, &ground, image, Some(&send), &agent::Hooks {
+                    app: Some(&app),
+                    on_tool: Some(&on_tool),
+                    confirm: Some(&confirm),
+                },
+            )?;
+            Ok::<_, String>((answer, false))
+        }
     })
     .await
-    .map_err(|e| format!("Nova couldn't finish: {e}"))?
+    .map_err(|e| format!("Nova couldn't finish: {e}"))??;
+    reply.spoken = spoke;
+    Ok(reply)
+}
+
+/// Parks a confirmation on the shared map, tells the panel, and waits for the click. A panel that
+/// never answers (closed window, ignored bubble) reads as a no after two minutes, never as a yes.
+fn confirm_with_user(app: &AppHandle, summary: &str, detail: &str) -> bool {
+    let id = format!(
+        "ask-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or(0)
+    );
+    let (sender, answer) = std::sync::mpsc::channel();
+    app.state::<PendingAsks>()
+        .0
+        .lock()
+        .expect("the ask map never poisons")
+        .insert(id.clone(), sender);
+    let asked = app
+        .emit("nova-ask", serde_json::json!({ "id": id, "summary": summary, "detail": detail }))
+        .is_ok();
+    let allowed = if asked {
+        answer
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    app.state::<PendingAsks>()
+        .0
+        .lock()
+        .expect("the ask map never poisons")
+        .remove(&id);
+    allowed
+}
+
+#[tauri::command]
+fn resolve_ask(app: AppHandle, id: String, allow: bool) -> Result<bool, String> {
+    let sender = app
+        .state::<PendingAsks>()
+        .0
+        .lock()
+        .expect("the ask map never poisons")
+        .remove(&id);
+    Ok(sender.map(|sender| sender.send(allow).is_ok()).unwrap_or(false))
+}
+
+/// What a saved notes folder resolves to, for the Setup panel's Check button.
+#[tauri::command]
+fn brain_check(path: String) -> Result<Vec<String>, String> {
+    match brain::resolve(&path)? {
+        Some(brain) => Ok(brain::describe(&brain)),
+        None => Ok(vec!["No notes folder is configured.".into()]),
+    }
+}
+
+/// Creates the starter notes folder (never overwriting) and reports what now exists.
+#[tauri::command]
+fn brain_create(path: String) -> Result<Vec<String>, String> {
+    Ok(brain::describe(&brain::create(&path)?))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -715,6 +979,7 @@ pub fn run() {
     builder
         .manage(Arc::new(Mutex::new(Store::default())))
         .manage(Arc::new(AtomicBool::new(false)))
+        .manage(PendingAsks::default())
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 window.app_handle().exit(0);
@@ -729,17 +994,30 @@ pub fn run() {
             complete_current,
             split_current,
             load_settings,
+            live_state,
             save_settings,
+            speech_enabled,
+            set_speech,
+            #[cfg(windows)]
+            speak_reply,
+            stop_speaking,
             provider_defaults,
             set_expanded,
             ask_companion,
             test_provider,
+            resolve_ask,
+            brain_check,
+            brain_create,
             #[cfg(windows)]
             screen::capture_screen,
+            #[cfg(windows)]
+            screen::copy_screen_text,
             #[cfg(windows)]
             screen::share_screen,
             #[cfg(windows)]
             window_capture::share_window,
+            #[cfg(windows)]
+            screen::watch_screen,
             #[cfg(windows)]
             screen::begin_snip,
             #[cfg(windows)]
@@ -753,10 +1031,19 @@ pub fn run() {
             companion::decode_drop,
             links::read_link,
             voice::transcribe_voice,
+            whisper_install::download_whisper,
+            #[cfg(windows)]
+            kokoro_install::download_kokoro,
             #[cfg(windows)]
             desktop::clipboard_history,
             #[cfg(windows)]
             desktop::clipboard_copy,
+            #[cfg(windows)]
+            desktop::search_text,
+            #[cfg(windows)]
+            desktop::replace_selection,
+            #[cfg(windows)]
+            speak_text,
             #[cfg(windows)]
             desktop::watch_process,
             #[cfg(windows)]
@@ -766,6 +1053,40 @@ pub fn run() {
             #[cfg(windows)]
             for window in app.webview_windows().values() {
                 screen::exclude(window);
+            }
+            // One invisible, click-through window per monitor: the drawing surface for the
+            // agent's on-screen marks. Built here (not in tauri.conf.json) because the count
+            // follows the monitors. They capture-exclude like every Nova window, so Nova never
+            // screenshots its own annotations.
+            #[cfg(windows)]
+            {
+                use tauri::WebviewUrl;
+                for (index, rect) in screen::monitors().into_iter().take(4).enumerate() {
+                    let label = format!("overlay-{index}");
+                    if let Ok(overlay) = tauri::WebviewWindowBuilder::new(app, &label, WebviewUrl::default())
+                        .title("Nova overlay")
+                        .decorations(false)
+                        .transparent(true)
+                        .always_on_top(true)
+                        .focused(false)
+                        .focusable(false)
+                        .skip_taskbar(true)
+                        .resizable(false)
+                        .shadow(false)
+                        .visible(true)
+                        .build()
+                    {
+                        screen::exclude(&overlay);
+                        let _ = overlay.set_ignore_cursor_events(true);
+                        // The rects from the monitor walk are physical pixels; Tauri's builder
+                        // speaks logical ones, so the placement happens here, physical to physical.
+                        let _ = overlay.set_position(tauri::PhysicalPosition::new(rect.left, rect.top));
+                        let _ = overlay.set_size(tauri::PhysicalSize::new(
+                            (rect.right - rect.left).max(1) as u32,
+                            (rect.bottom - rect.top).max(1) as u32,
+                        ));
+                    }
+                }
             }
             if let Some(ghost) = app.get_webview_window("ghost") {
                 ghost.set_ignore_cursor_events(true)?;
