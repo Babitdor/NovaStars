@@ -20,6 +20,21 @@ Built with React, TypeScript, Vite, Tauri 2, and Rust.
 
 _UI captures use mocked model responses. Native desktop features require an interactive Windows session._
 
+## Companion states
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/companion/idle.png" width="112" alt="Nova idle" /><br /><sub>Idle</sub></td>
+    <td align="center"><img src="docs/companion/thinking.png" width="112" alt="Nova thinking" /><br /><sub>Thinking</sub></td>
+    <td align="center"><img src="docs/companion/working.png" width="112" alt="Nova working" /><br /><sub>Working</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/companion/listening.png" width="112" alt="Nova listening" /><br /><sub>Listening</sub></td>
+    <td align="center"><img src="docs/companion/happy.png" width="112" alt="Nova happy" /><br /><sub>Happy</sub></td>
+    <td align="center"><img src="docs/companion/concerned.png" width="112" alt="Nova concerned" /><br /><sub>Concerned</sub></td>
+  </tr>
+</table>
+
 ## Features
 
 - Local Ollama models with optional OpenAI-compatible cloud routing.
