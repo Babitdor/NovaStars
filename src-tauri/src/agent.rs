@@ -193,6 +193,9 @@ pub fn run(
                     &|ask_summary: &str, detail: &str| confirm(ask_summary, detail),
                 )
             };
+            #[cfg(windows)]
+            crate::receipts::record(hooks.app, &call.name, &summary, &outcome.content,
+                outcome.image.as_ref().map(|image| image.data.as_str()), hooks.background);
             let mut content = outcome.content.clone();
             if outcome.image.is_some() && !vision {
                 content.push_str("\n(This model can't see images: work from the on-screen text above.)");

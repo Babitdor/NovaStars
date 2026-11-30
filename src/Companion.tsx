@@ -12,9 +12,11 @@ import type { LucideIcon } from "lucide-react";
 import { Icon, Sparkles, CircleHelp, Languages, SpellCheck, AlignLeft, Copy, Check, Replace, Volume2,
   VolumeX, Pin, ChevronDown, ChevronUp, Maximize2, ArrowUp, LoaderCircle, Eye, EyeOff, ScreenShare,
   ScreenShareOff, Crop, Type, Paperclip, Clipboard, Cpu, Cloud, Keyboard, Mic, FileText,
-  ShieldCheck, TriangleAlert, AppWindow, Crosshair, Bell, X, Phone, PhoneOff } from "./icons";
+  ShieldCheck, TriangleAlert, AppWindow, Crosshair, Bell, X, Phone, PhoneOff, ExternalLink, MessageSquare } from "./icons";
 
-type Action = "ask" | "auto" | "explain" | "translate" | "grammar" | "summarize" | "reason";
+type Action = "ask" | "auto" | "explain" | "translate" | "grammar" | "summarize" | "reason" | "search";
+// Translate offers these when the text is already in the user's language, or to switch.
+const LANGUAGES = ["English", "Spanish", "French", "German", "Portuguese", "Italian", "Hindi", "Chinese", "Japanese", "Korean", "Arabic", "Russian"];
 type Reply = { text: string; model: string; local: boolean; spoken: boolean; fallback?: string | null };
 type ConversationStatus = { count: number; last_at: number | null; enabled: boolean };
 export type Attachment = { name: string; text: string; image?: ScreenImage };
@@ -64,8 +66,18 @@ export function useCompanion(onOpen: (compact?: boolean) => void, customActions:
   const [selection, setSelection] = useState<Selected | null>(null);
   // The answer bubble: one or two lines, quick actions, gone on its own unless you keep it.
   const [bubble, setBubble] = useState<
-    { text: string; source: string; pinned: boolean; wide: boolean; failed: boolean; copied: boolean; reminder?: string } | null
+    { text: string; source: string; pinned: boolean; wide: boolean; failed: boolean; copied: boolean; reminder?: string;
+      // What a selection action produced: Search's distilled query, Translate's target language,
+      // and whether the text was already in it (then the bubble offers other languages).
+      kind?: "explain" | "translate" | "search"; query?: string; target?: string; already?: boolean;
+      // The app the selection came from, for the bubble's header.
+      app?: string;
+      // A check-in (body doubling) or other prompt: a header and its own buttons.
+      title?: string; choices?: { label: string; run: () => void }[] } | null
   >(null);
+  const selectionKey = useRef<(index: number) => void>(() => {});
+  // A Search that couldn't run through a model still opens the browser with the selection.
+  const searchFallback = useRef<string | null>(null);
   // A reminder or a focus nudge arrives from the scheduler; the ref keeps the listener stable.
   const onReminder = useRef<(reminder: { id: string; text: string; job: boolean }) => void>(() => {});
   // Settings the listeners read at the moment they fire, without re-subscribing.
@@ -227,6 +239,8 @@ export function useCompanion(onOpen: (compact?: boolean) => void, customActions:
       setNotice(message);
     });
     void subscribe<{ id: string; text: string; job: boolean }>("nova-reminder", (reminder) => onReminder.current(reminder));
+    // Ctrl+Alt+1/2/3 press the arc's buttons while a selection is showing.
+    void subscribe<number>("nova-selection-key", (index) => selectionKey.current(index));
     void subscribe("nova-live-toggle", () => toggleLive.current());
     void subscribe<{ title: string; state: string }>("nova-agent", (run) => {
       if (run.state !== "running") setNotice(`Agent "${run.title}" ${run.state === "done" ? "finished — its report is open as a card" : "stopped"}.`);
@@ -368,7 +382,20 @@ export function useCompanion(onOpen: (compact?: boolean) => void, customActions:
       // A conversational reply may have been appended to memory; refresh the count so the line
       // appears (or grows) without another round trip on the next open.
       refreshMemory();
-      setBubble((current) => current && { ...current, text: answer.text, wide: /\`\`\`|\n\s*\|/.test(answer.text) });
+      setBubble((current) => {
+        if (!current) return current;
+        let text = answer.text;
+        let query: string | undefined;
+        const line = /^\s*Query:\s*(.+)\n+/i.exec(text);
+        if (current.kind === "search" && line) {
+          query = line[1].trim();
+          text = text.slice(line[0].length);
+        }
+        const already = current.kind === "translate" && text.trim().replace(/[."']/g, "").toUpperCase() === "ALREADY";
+        if (already) text = `This is already in ${current.target}. Translate it into:`;
+        // Language choices wait for a pick instead of fading out under the pointer.
+        return { ...current, text, query, already, pinned: current.pinned || already, wide: /\`\`\`|\n\s*\|/.test(text) };
+      });
       if (fromVoice.current && settingsRef.current?.keep_listening) {
         void (async () => {
           // Two quiet checks in a row: the streamed voice may still be synthesizing its last sentence.
@@ -388,9 +415,17 @@ export function useCompanion(onOpen: (compact?: boolean) => void, customActions:
       speechNow.current = null;
       stopStream();
       void invoke("stop_speaking").catch(() => {});
-      setError(String(e));
-      setBubble((current) => current && { ...current, text: String(e), failed: true });
+      const source = searchFallback.current;
+      if (source !== null) {
+        // The model couldn't search (no tools, offline): the browser still can.
+        void invoke("search_text", { text: source }).catch(() => {});
+        setBubble((current) => current && { ...current, text: "Nova couldn't search this itself, so it's open in your browser.", failed: false });
+      } else {
+        setError(String(e));
+        setBubble((current) => current && { ...current, text: String(e), failed: true });
+      }
     } finally {
+      searchFallback.current = null;
       fromVoice.current = false;
       inFlight.current = false;
       setBusy(false);
@@ -783,11 +818,24 @@ export function useCompanion(onOpen: (compact?: boolean) => void, customActions:
       onPointerEnter={() => setBubbleHover(true)}
       onPointerLeave={() => setBubbleHover(false)}
     >
-      {bubble.text
-        ? <div ref={bubbleText} className={`answer-text${expanded ? " expanded" : ""}`}>{bubble.text}</div>
+      {(bubble.kind || bubble.reminder || bubble.title) && <div className="bubble-head">
+        <span className="bubble-kind">{bubble.title ? bubble.title : bubble.reminder ? "Reminder" : bubble.kind === "translate" ? `Translate → ${bubble.target}`
+          : bubble.kind === "search" ? (bubble.query ? `Search · ${bubble.query}` : "Search") : "Explain"}</span>
+        {bubble.app && <span className="bubble-app">{bubble.app}</span>}
+      </div>}
+      {bubble.text || (busy && partial)
+        ? <div ref={bubbleText} className={`answer-text${expanded ? " expanded" : ""}`}>
+          {bubble.text || partial.replace(/^\s*Query:[^\n]*\n*/i, "")}</div>
         : <div className="thinking-dots" role="status" aria-label="Nova is thinking">
           <span /><span /><span />
         </div>}
+      {bubble.choices && <div className="answer-actions language-chips" role="group" aria-label="Choices">
+        {bubble.choices.map((choice) => <button key={choice.label} className="ghost" onClick={() => { choice.run(); setBubble(null); }}>{choice.label}</button>)}
+      </div>}
+      {bubble.already && bubble.source && <div className="answer-actions language-chips" role="group" aria-label="Translate into">
+        {LANGUAGES.filter((language) => language !== bubble.target).slice(0, 8).map((language) =>
+          <button key={language} className="ghost" onClick={() => translateInto(bubble.source, language)}>{language}</button>)}
+      </div>}
       {bubble.reminder && <div className="answer-actions reminder-actions">
         <Icon icon={Bell} size={12} />
         {["10m", "1h", "tomorrow"].map((until) => <button key={until} className="ghost" onClick={() => {
@@ -795,7 +843,7 @@ export function useCompanion(onOpen: (compact?: boolean) => void, customActions:
         }}>{until === "tomorrow" ? "Tomorrow" : `Snooze ${until}`}</button>)}
         <button className="ghost" aria-label="Done" title="Done" onClick={() => setBubble(null)}><Icon icon={X} size={12} /></button>
       </div>}
-      {!!bubble.text && !bubble.reminder && <div className="answer-actions">
+      {!!bubble.text && !bubble.reminder && !bubble.choices && <div className="answer-actions">
         <button className="ghost" onClick={() => {
           // The bubble has to say it worked: the panel's notice is not on screen here.
           void invoke("clipboard_copy", { text: bubble.text, format: "plain", pattern: "" }).then(() => {
@@ -805,10 +853,29 @@ export function useCompanion(onOpen: (compact?: boolean) => void, customActions:
         }} aria-label={bubble.copied ? "Copied" : "Copy"} title={bubble.copied ? "Copied" : "Copy"}>
           <Icon icon={bubble.copied ? Check : Copy} size={12} />
         </button>
-        {bubble.source && <button className="ghost" onClick={() => {
+        {/* Only a translation replaces the selection: an explanation or search result never does. */}
+        {bubble.source && bubble.kind === "translate" && !bubble.already && <button className="ghost" onClick={() => {
           void invoke("replace_selection", { expected: bubble.source, text: bubble.text })
             .then(() => setBubble(null), (error) => setError(String(error)));
-        }} aria-label="Replace" title="Type this over the selection"><Icon icon={Replace} size={12} /></button>}
+        }} aria-label="Replace" title="Type the translation over the selection"><Icon icon={Replace} size={12} /></button>}
+        {bubble.kind === "translate" && !bubble.already && bubble.source && <select className="bubble-select" aria-label="Translate into"
+          value={bubble.target} onChange={(e) => translateInto(bubble.source, e.target.value)}>
+          {LANGUAGES.map((language) => <option key={language}>{language}</option>)}
+        </select>}
+        {bubble.kind === "search" && <button className="ghost" onClick={() => {
+          void invoke("search_text", { text: bubble.query || bubble.source }).catch((error) => setError(String(error)));
+        }} aria-label="Open in browser" title={`Search the web for “${bubble.query || bubble.source.slice(0, 60)}”`}>
+          <Icon icon={ExternalLink} size={12} /></button>}
+        {bubble.source && <button className="ghost" aria-label="Ask more" title="Ask a follow-up about this" onClick={() => {
+          setContext(bubble.source);
+          setName("Selected text");
+          setImage(undefined);
+          setShowContext(true);
+          setPrompt("");
+          setBubble(null);
+          onOpen();
+          requestAnimationFrame(() => input.current?.focus());
+        }}><Icon icon={MessageSquare} size={12} /></button>}
         <button className="ghost" onClick={() => {
           void invoke<Speech | null>("speak_text", { text: bubble.text })
             .then(playAudio, (error) => setError(String(error)));
@@ -843,26 +910,48 @@ export function useCompanion(onOpen: (compact?: boolean) => void, customActions:
       setError(String(error));
     }
   };
-  // Fixed on purpose: these three work on any selection, and Search never reaches a model.
+  // Fixed on purpose: these three work on any selection, and all three answer in the bubble.
   const selectionActions: [Action | "search", string][] = [
     ["translate", "Translate"], ["search", "Search"], ["explain", "Explain"],
   ];
+  // Translate the same selection into another language (from the bubble's language picker).
+  const translateInto = (text: string, target: string) => {
+    if (inFlight.current) return;
+    setBubble({ text: "", source: text, pinned: false, wide: false, failed: false, copied: false, kind: "translate", target });
+    void ask("translate", `Translate into ${target}.`, text, null, false);
+  };
   const runSelection = (action: Action | "search") => {
     if (!selection || inFlight.current) return;
-    if (action === "search") {
-      void invoke("search_text", { text: selection.text }).catch((error) => setError(String(error)));
-      setSelection(null);
-      return;
-    }
     const text = selection.text;
+    // The app in front is where the text was selected; grounding off says nothing, which is right.
+    void invoke<string>("live_state").then((state) => {
+      const app = state.split(" · ")[0]?.replace(/\.exe$/i, "");
+      if (app && !/^\w{3} \d/.test(app)) setBubble((current) => current && current.source === text ? { ...current, app } : current);
+    }, () => {});
     setContext(text);
     setName("Selected text");
     setImage(undefined);
     setShowContext(true);
-    setBubble({ text: "", source: text, pinned: false, wide: false, failed: false, copied: false });
     setExpanded(false);
     setSelection(null);
-    void ask(action, "", text, null, false);
+    if (action === "translate") {
+      translateInto(text, settingsRef.current?.translate_to?.trim() || "English");
+      return;
+    }
+    const kind = action === "search" ? "search" : "explain";
+    setBubble({ text: "", source: text, pinned: false, wide: false, failed: false, copied: false, kind });
+    if (action === "search") searchFallback.current = text;
+    void ask(action === "search" ? "search" : "explain", "", text, null, false);
+  };
+  selectionKey.current = (index) => {
+    const pick = selectionActions[index];
+    if (pick && selection && !bubble) runSelection(pick[0]);
+  };
+  // A gentle prompt by the dot with its own buttons (body doubling's check-ins, the day's shape,
+  // "you seem stuck"). It stays until answered or dismissed, and is spoken if read-aloud is on.
+  const nudge = (title: string, text: string, choices: { label: string; run: () => void }[] = [], speak = true) => {
+    setBubble({ text, source: "", pinned: true, wide: false, failed: false, copied: false, title, choices });
+    if (speak && speaksNow.current) void invoke<Speech | null>("speak_text", { text }).then(playAudio).catch(() => {});
   };
   // Another tab (Tasks' "Help me") asks through the same path as typing it here.
   const send = (text: string) => {
@@ -870,7 +959,7 @@ export function useCompanion(onOpen: (compact?: boolean) => void, customActions:
     setBubble(null);
     void ask(routeNow.current, text, "", null, true);
   };
-  return { content, palette, bubble, bubbleView, busy, working, recording, sharing, error, ready: reply !== null, send,
+  return { content, palette, bubble, bubbleView, busy, working, recording, sharing, error, ready: reply !== null, send, nudge,
     live, wakeOn, lastReply: reply?.text ?? "",
     replyId, notice, attach, watch, selection, selectionActions, runSelection, toolLine,
     dismissSelection: () => setSelection(null), cycleClipboard, refreshMemory };

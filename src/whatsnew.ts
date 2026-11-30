@@ -3,6 +3,21 @@ export type Update = { version: string; date: string; items: { kind: "new" | "im
 
 export const UPDATES: Update[] = [
   {
+    version: "0.5.0",
+    date: "2026-11-30",
+    items: [
+      { kind: "new", title: "Teach me by showing", text: "Say \"watch me do this once\" (or Abilities → Teach Nova), do it, press Stop. I turn it into a skill I can repeat with your mouse and keyboard." },
+      { kind: "new", title: "I'll sit with you", text: "On a task, press Sit with me: a focus block, a quiet check-in every 10 minutes, and a small celebration when it's done." },
+      { kind: "new", title: "A pen, not a panel", text: "Ask how to do something on screen and I draw the answer there, each mark appearing as I say it." },
+      { kind: "new", title: "Receipts", text: "Setup → Activity shows everything I did, with what the screen looked like and Undo for notes, reminders, tasks, skills and memories." },
+      { kind: "new", title: "I notice when you're stuck — once", text: "An error dialog, or a long stretch on one thing: I offer help one time, then stay quiet." },
+      { kind: "new", title: "The shape of the day", text: "A morning card when you sit down, and in the evening what you finished. Never what you didn't." },
+      { kind: "new", title: "Memory you can see", text: "Memory shows what I know about you as cards you can edit or forget." },
+      { kind: "improved", title: "Explain, Translate and Search answer", text: "In a bubble by your selection, with your model. Search reads long selections and answers with sources." },
+      { kind: "improved", title: "One look", text: "Drawings, cards and bubbles share the panel's skin; the dot wears a ring with your task's progress; Ctrl+Alt+1/2/3 press the selection buttons." },
+    ],
+  },
+  {
     version: "0.4.0",
     date: "2026-11-29",
     items: [

@@ -41,7 +41,7 @@ pub fn specs(brain: Option<&Brain>, allow_actions: bool, lite: bool) -> Vec<Spec
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "What to search for, under 256 characters" },
+                    "query": { "type": "string", "description": "What to search for; longer passages are trimmed to the first sentence(s)" },
                     "count": { "type": "integer", "minimum": 1, "maximum": 5, "description": "How many results (default 5)" }
                 },
                 "required": ["query"]
@@ -153,7 +153,8 @@ pub fn specs(brain: Option<&Brain>, allow_actions: bool, lite: bool) -> Vec<Spec
                             "points": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } }, "description": "trace: [x, y] pairs" },
                             "nodes": { "type": "array", "items": { "type": "object" }, "description": "flow: {id, text, x, y} (or find instead of x, y)" },
                             "links": { "type": "array", "items": { "type": "object" }, "description": "flow: {from, to, text}" },
-                            "tone": { "type": "string", "enum": ["teal", "amber", "coral", "lilac", "sky", "lime", "red", "white"] }
+                            "tone": { "type": "string", "enum": ["teal", "amber", "coral", "lilac", "sky", "lime", "red", "white"] },
+                            "say": { "type": "string", "description": "One short spoken line for this mark: it appears as Nova says it (a caption if read-aloud is off)" }
                         },
                         "required": ["kind"]
                     }
@@ -329,6 +330,19 @@ fn companion_specs(allow_actions: bool, lite: bool) -> Vec<Spec> {
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
         },
         Spec {
+            name: "start_watching",
+            description: "Teach by showing: when the user says \"watch me do this\" or \"let me show you how\", start recording their clicks and typing. Tell them to say \"done\" (or press Stop) when finished.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "title": { "type": "string", "description": "What they are about to show, in a few words" } }
+            }),
+        },
+        Spec {
+            name: "stop_watching",
+            description: "Stop recording what the user is showing and save it as a skill you can repeat. Use when they say \"done\", \"that's it\" or \"stop watching\".",
+            parameters: serde_json::json!({ "type": "object", "properties": {} }),
+        },
+        Spec {
             name: "list_tasks",
             description: "The user's tasks: each goal, progress, and the next step of the active one. Use it for \"what's next?\" or \"what am I working on?\".",
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
@@ -466,6 +480,7 @@ fn companion_tool(
                 }
             }
             crate::reminders::add(&data, &text, &arg(args, "due"), &arg(args, "repeat"), job).map(|r| {
+                offer_undo(UndoOffer::CancelReminder { id: r.id.clone() });
                 format!(
                     "Set {} {}: \"{}\" for {}{}.",
                     if r.job { "job" } else { "reminder" },
@@ -495,6 +510,26 @@ fn companion_tool(
             }
             Ok(text)
         }
+        #[cfg(windows)]
+        "start_watching" => match app {
+            // It records keystrokes, so it always asks — even with confirmations off.
+            Some(_) if !confirm("start watching your clicks and typing to learn this?", "Nova records until you say done or press Stop. Password fields are never recorded.") => {
+                return denied("watching");
+            }
+            Some(app) => crate::teach::start(&arg(args, "title")).map(|_| {
+                let _ = app.emit("nova-teach", serde_json::json!({ "recording": true, "steps": 0 }));
+                "Watching now. Ask the user to do it once, then say \"done\".".to_string()
+            }),
+            None => Err("Watching needs the running app.".into()),
+        },
+        #[cfg(windows)]
+        "stop_watching" => match app {
+            Some(app) => crate::teach::stop().and_then(|(title, steps)| {
+                let _ = app.emit("nova-teach", serde_json::json!({ "recording": false, "steps": 0 }));
+                crate::make_skill_for_tool(app, &title, &steps)
+            }),
+            None => Err("Watching needs the running app.".into()),
+        },
         "list_tasks" => match app {
             Some(app) => Ok(crate::board(app).text()),
             None => Err("Tasks need the running app.".into()),
@@ -506,6 +541,7 @@ fn companion_tool(
                     .unwrap_or_default();
                 let task = crate::tasks::TaskState::from_texts(&arg(args, "goal"), steps);
                 crate::update_board(app, |board| board.add(task)).map(|id| {
+                    offer_undo(UndoOffer::DeleteTask { id });
                     let board = crate::board(app);
                     let summary = board.tasks.iter().find(|t| t.id == id).map(|t| t.summary()).unwrap_or_default();
                     format!("Added task {id} and made it active: {summary}")
@@ -563,7 +599,10 @@ fn companion_tool(
                     if !confirm(&format!("install the skill \"{}\"?", clip(&skill, 60)), &clip(&format!("{description}\n\n{steps}"), 400)) {
                         return denied("the install");
                     }
-                    crate::skills::save(&data, &skill, &description, &steps).map(|slug| format!("Installed skill {slug}."))
+                    crate::skills::save(&data, &skill, &description, &steps).map(|slug| {
+                        offer_undo(UndoOffer::DeleteSkill { slug: slug.clone() });
+                        format!("Installed skill {slug}.")
+                    })
                 }
                 Err(error) => Err(error),
             }
@@ -603,7 +642,10 @@ fn companion_tool(
                 return denied("it");
             }
             crate::skills::save(&data, &skill, &arg(args, "description"), &arg(args, "steps"))
-                .map(|slug| format!("Saved skill {slug}."))
+                .map(|slug| {
+                    offer_undo(UndoOffer::DeleteSkill { slug: slug.clone() });
+                    format!("Saved skill {slug}.")
+                })
         }
     };
     say(result.unwrap_or_else(|error| error))
@@ -634,6 +676,25 @@ pub fn mcp_tool(
     }
     say(crate::mcp::call(&connection, &tool.name, args).unwrap_or_else(|error| format!("{} failed: {error}", connection.name)))
 }
+
+/// The receipts' undo, offered by a tool that just did something reversible.
+#[cfg(windows)]
+use crate::receipts::Undo as UndoOffer;
+#[cfg(windows)]
+fn offer_undo(undo: UndoOffer) {
+    crate::receipts::offer(undo);
+}
+#[cfg(not(windows))]
+#[allow(dead_code)]
+enum UndoOffer {
+    RestoreFile { path: PathBuf, previous: Option<String> },
+    CancelReminder { id: String },
+    DeleteTask { id: u64 },
+    DeleteSkill { slug: String },
+    ForgetMemory { id: String },
+}
+#[cfg(not(windows))]
+fn offer_undo(_undo: UndoOffer) {}
 
 /// What the model receives as the tool's result. `image` rides along only for providers that can
 /// show it (a screenshot a vision model should aim at); the loop shapes it per provider.
@@ -694,7 +755,7 @@ pub fn execute(
         }
         "set_reminder" | "list_reminders" | "cancel_reminder" | "snooze_reminder" | "start_focus" | "stop_focus"
         | "use_skill" | "save_skill" | "show_card" | "send_agent" | "install_skill" | "add_connection"
-        | "list_tasks" | "add_task" | "task_step" => companion_tool(app, brain, name, args, allow_actions, skip_allow, confirm),
+        | "list_tasks" | "add_task" | "task_step" | "start_watching" | "stop_watching" => companion_tool(app, brain, name, args, allow_actions, skip_allow, confirm),
         other => Outcome { image: None, content: format!("There is no tool named {other}.") },
     }
 }
@@ -762,7 +823,9 @@ fn remember(
         return denied("it");
     }
     match memory::remember(brain, kind, &title, &details, &tags, due.as_deref()) {
-        Ok(entry) => Outcome {
+        Ok(entry) => {
+            offer_undo(UndoOffer::ForgetMemory { id: entry.id.clone() });
+            Outcome {
             image: None,
             content: format!(
                 "Saved {} {}: \"{}\".",
@@ -774,7 +837,8 @@ fn remember(
                 entry.id,
                 entry.title
             ),
-        },
+        }
+        }
         Err(error) => Outcome { image: None, content: format!("Could not save that memory: {error}") },
     }
 }
@@ -1097,8 +1161,16 @@ fn write(
     if let Err(error) = std::fs::create_dir_all(parent) {
         return Outcome { image: None, content: format!("Could not prepare {}: {error}", parent.display()) };
     }
+    // A receipt can put the file back: what was there before (if small enough), or nothing.
+    let previous = std::fs::metadata(&path).ok().filter(|m| m.len() <= 1024 * 1024).and_then(|_| std::fs::read_to_string(&path).ok());
+    let existed = path.exists();
     match std::fs::write(&path, content) {
-        Ok(()) => Outcome { image: None, content: format!("Wrote {} ({} bytes).", path.display(), content.len()) },
+        Ok(()) => {
+            if previous.is_some() || !existed {
+                offer_undo(UndoOffer::RestoreFile { path: path.clone(), previous });
+            }
+            Outcome { image: None, content: format!("Wrote {} ({} bytes).", path.display(), content.len()) }
+        }
         Err(error) => Outcome { image: None, content: format!("Could not write {}: {error}", path.display()) },
     }
 }

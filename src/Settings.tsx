@@ -4,8 +4,10 @@ import { listen } from "@tauri-apps/api/event";
 import { playAudio, type Speech } from "./audio";
 import { Markdown } from "./markdown";
 import { UPDATES } from "./whatsnew";
+import { MemoryCards } from "./Memory";
+import { ActivityPage } from "./Activity";
 import { NovaAvatar } from "./NovaAvatar";
-import { Icon, Activity, Download, Save, Plus, X, Trash2, Timer, Bell, Plug, RefreshCw } from "./icons";
+import { Icon, Activity, Download, Save, Plus, X, Trash2, Timer, Bell, Plug, RefreshCw, Eye } from "./icons";
 
 export type Provider = "openai" | "ollama";
 
@@ -56,6 +58,10 @@ export type Settings = {
   sync_passphrase: string;
   route: "ask" | "auto" | "reason";
   pronunciations: string;
+  translate_to: string;
+  evening_recap: boolean;
+  recap_hour: number;
+  notice_stuck: boolean;
 };
 
 export type Shortcuts = { summon: string; ask: string; snip: string; voice: string; generate: string; live: string };
@@ -96,7 +102,8 @@ export const DEFAULT_SETTINGS: Settings = {
   focus_distractions: "", mic_device: "", user_name: "", onboarded: true,
   shortcuts: { summon: "Ctrl+Alt+N", ask: "Ctrl+Alt+A", snip: "Ctrl+Alt+S", voice: "Ctrl+Alt+V", generate: "Ctrl+Alt+G", live: "Ctrl+Alt+L" },
   keep_listening: false, wake_word: false, live_model: "gemini-3.8-live", live_voice: "Kore", live_api_key: "",
-  personality: "nova", look: "nova", connections: [], sync_folder: "", sync_passphrase: "", route: "auto", pronunciations: "",
+  personality: "nova", look: "nova", connections: [], sync_folder: "", sync_passphrase: "", route: "auto", pronunciations: "", translate_to: "English",
+  evening_recap: true, recap_hour: 18, notice_stuck: true,
 };
 
 type Progress = { step: string; done: number; total: number } | null;
@@ -106,7 +113,7 @@ type Skill = { slug: string; name: string; description: string; own: boolean };
 type AgentRun = { id: string; title: string; task: string; state: string; result: string };
 type ConversationStatus = { count: number; last_at: number | null; enabled: boolean };
 
-const PAGES = ["Home", "Memory", "Abilities", "Connections", "Model", "Appearance", "Speaking", "Listening", "Shortcuts", "General", "Second brain", "What's new"] as const;
+const PAGES = ["Home", "Activity", "Memory", "Abilities", "Connections", "Model", "Appearance", "Speaking", "Listening", "Shortcuts", "General", "Second brain", "What's new"] as const;
 type Page = typeof PAGES[number];
 
 // The chords the panel and tour show; the Shortcuts page edits the real ones.
@@ -160,12 +167,19 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
   const [focusTask, setFocusTask] = useState("");
   const [draft, setDraft] = useState({ text: "", due: "in 30m", repeat: "", job: false });
   const [skills, setSkills] = useState<Skill[]>([]);
-  const [memories, setMemories] = useState("");
   const [conversation, setConversation] = useState<ConversationStatus | null>(null);
   const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
   const [agents, setAgents] = useState<AgentRun[]>([]);
   const [agentDraft, setAgentDraft] = useState({ title: "", task: "" });
   const [skillLink, setSkillLink] = useState("");
+  // Teach by showing: what to call it, whether Nova is watching, and what it learned.
+  const [teachTitle, setTeachTitle] = useState("");
+  const [teaching, setTeaching] = useState<{ recording: boolean; steps: number }>({ recording: false, steps: 0 });
+  const [taught, setTaught] = useState<{ name: string; description: string; steps: string; recorded: string[] } | null>(null);
+  useEffect(() => {
+    const off = listen<{ recording: boolean; steps: number }>("nova-teach", (e) => setTeaching(e.payload));
+    return () => { void off.then((dispose) => dispose()); };
+  }, []);
   const [connectionNotes, setConnectionNotes] = useState<Record<number, string>>({});
 
   const set = <K extends keyof Settings>(key: K, value: Settings[K]) => setSettings((current) => ({ ...current, [key]: value }));
@@ -200,7 +214,6 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
     setNotice("");
     if (page === "Abilities") void invoke<Skill[] | null>("list_skills").then((list) => setSkills(list ?? []), fail);
     if (page === "Memory") {
-      void invoke<string | null>("list_memories").then((text) => setMemories(text ?? ""), (error) => setMemories(String(error)));
       void invoke<ConversationStatus>("conversation_status").then(setConversation, () => {});
     }
     if (page === "Listening") {
@@ -349,6 +362,8 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
       </form>
     </>,
 
+    "Activity": <ActivityPage />,
+
     "Memory": <>
       <label>Recent conversation</label>
       <Toggle checked={settings.remember_chats} onChange={(v) => set("remember_chats", v)}>Remember recent conversations on this PC</Toggle>
@@ -360,9 +375,18 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
           refreshMemory();
         }, fail)}>Forget conversation</button>
       </div>
-      <Toggle checked={settings.morning_briefing} onChange={(v) => set("morning_briefing", v)}>Morning briefing: start the first chat of the day with what's due</Toggle>
-      <label>What Nova keeps in your Second Brain</label>
-      <div className="memory-list"><Markdown text={memories || "Nothing saved yet."} /></div>
+      <label>The shape of the day</label>
+      <Toggle checked={settings.morning_briefing} onChange={(v) => set("morning_briefing", v)}>Morning: when you sit down, a card with today's reminders and your next step</Toggle>
+      <div className="row">
+        <Toggle checked={settings.evening_recap} onChange={(v) => set("evening_recap", v)}>Evening: what you finished today (never what you didn't), from</Toggle>
+        <select className="task-input narrow" aria-label="Evening card hour" value={settings.recap_hour}
+          onChange={(e) => set("recap_hour", Number(e.target.value))}>
+          {[16, 17, 18, 19, 20, 21, 22].map((hour) => <option key={hour} value={hour}>{hour}:00</option>)}
+        </select>
+      </div>
+      <Toggle checked={settings.notice_stuck} onChange={(v) => set("notice_stuck", v)}>Notice when I'm stuck: offer help once when an error appears or I've been on one thing a long time</Toggle>
+      <label>What Nova knows about you</label>
+      <MemoryCards />
     </>,
 
     "Abilities": <>
@@ -383,6 +407,31 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
       </div>)}
       {settings.custom_actions.length < 8 && <button className="secondary add-action"
         onClick={() => set("custom_actions", [...settings.custom_actions, { label: "", prompt: "" }])}><Icon icon={Plus} />Add action</button>}
+      <label>Teach Nova by showing</label>
+      <div className="note">Start watching, do the thing once in any app, then press Stop. Nova turns what you did into a skill it can repeat with your mouse and keyboard. Password fields and Nova's own shortcuts are never recorded.</div>
+      {teaching.recording
+        ? <div className="row teach-live">
+            <span className="recording-dot" aria-hidden="true" />
+            <span className="note">Watching · {teaching.steps} step{teaching.steps === 1 ? "" : "s"}</span>
+            <button className="primary" onClick={() => void invoke<NonNullable<typeof taught>>("teach_stop")
+              .then((result) => { setTaught(result); void invoke<Skill[] | null>("list_skills").then((list) => setSkills(list ?? [])); }, fail)}>Stop and learn it</button>
+          </div>
+        : <form className="reminder-form" onSubmit={(e) => {
+            e.preventDefault();
+            setTaught(null);
+            void invoke("teach_start", { title: teachTitle }).then(() => setNotice("Watching. Do it once, then come back and press Stop."), fail);
+          }}>
+            <input className="task-input" aria-label="What you'll show" placeholder="What you'll show, e.g. export a report as PDF"
+              value={teachTitle} onChange={(e) => setTeachTitle(e.target.value)} />
+            <button className="secondary"><Icon icon={Eye} />Start watching</button>
+          </form>}
+      {taught && <div className="taught">
+        <strong>Learned: {taught.name}</strong>
+        <span className="note">{taught.description}</span>
+        <details><summary>What Nova recorded ({taught.recorded.length} steps)</summary>
+          <ol>{taught.recorded.map((line, i) => <li key={i}>{line}</li>)}</ol>
+        </details>
+      </div>}
       <label>Skills</label>
       <form className="reminder-form" onSubmit={(e) => {
         e.preventDefault();
@@ -453,6 +502,16 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
     </>,
 
     "Model": <>
+      <label>Where Nova thinks</label>
+      <div className="ob-choice route-choice" role="radiogroup" aria-label="Where Nova thinks">
+        {([["ask", "Local", "Everything stays on this PC. Fast, private, simpler answers."],
+          ["auto", "Auto", "Your cloud model whenever one is set up; local otherwise. Images you attach stay local."],
+          ["reason", "Cloud", "Always your cloud model. Best for seeing the screen and using apps."]] as const).map(([route, name, blurb]) =>
+          <button key={route} role="radio" aria-checked={settings.route === route} onClick={() => set("route", route)}>
+            <strong>{name}</strong><span>{blurb}</span>
+          </button>)}
+      </div>
+      <div className="note">Questions, Explain / Translate / Search, and task planning all use this. You can also switch it under the question box.</div>
       <label>Local · Ollama</label>
       <input className="task-input" aria-label="Local Ollama endpoint" value={settings.local_base_url} onChange={(e) => set("local_base_url", e.target.value)} />
       <input className="task-input" aria-label="Local Ollama model" value={settings.local_model} onChange={(e) => set("local_model", e.target.value)} />
@@ -460,17 +519,16 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
         onChange={(e) => set("local_vision_model", e.target.value)} />
       <button className="secondary" disabled={testingProvider} onClick={() => void checkProvider(false)}><Icon icon={Activity} />Test Ollama</button>
       <Toggle checked={settings.lite_mode} onChange={(v) => set("lite_mode", v)}>Lite mode: fewer tools and shorter answers, for small local models</Toggle>
-      <label>Cloud reasoning and vision</label>
-      <input className="task-input" aria-label="Cloud endpoint" placeholder={settings.provider === "openai" ? settings.base_url : "https://api.openai.com/v1"}
+      <label>Cloud · any OpenAI-compatible endpoint</label>
+      <input className="task-input" aria-label="Cloud endpoint" placeholder="https://api.openai.com/v1"
         value={settings.cloud_base_url} onChange={(e) => set("cloud_base_url", e.target.value)} />
-      <input className="task-input" aria-label="Cloud model" placeholder={settings.provider === "openai" ? settings.model : "gpt-4o-mini"}
+      <input className="task-input" aria-label="Cloud model" placeholder="Model, e.g. gpt-4o-mini"
         value={settings.cloud_model} onChange={(e) => set("cloud_model", e.target.value)} />
       <input className="task-input" aria-label="Cloud API key" type="password" placeholder="API key (optional if set by environment)"
         value={settings.cloud_api_key} onChange={(e) => set("cloud_api_key", e.target.value)} />
       <button className="secondary" disabled={testingProvider} onClick={() => void checkProvider(true)}><Icon icon={Activity} />Test cloud</button>
       <Toggle checked={settings.backup_local} onChange={(v) => set("backup_local", v)}>If the cloud fails, answer with the local model</Toggle>
       {providerTest && <div className="note" role="status">{providerTest}</div>}
-      <div className="note">Tasks are planned with the same model as your questions: the Local / Auto / Cloud choice in the panel.</div>
     </>,
 
     "Speaking": <>
@@ -588,6 +646,13 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
       <label>You</label>
       <input className="task-input" aria-label="Your name" placeholder="What should Nova call you?" maxLength={40}
         value={settings.user_name} onChange={(e) => set("user_name", e.target.value)} />
+      <label>Translate into</label>
+      <input className="task-input" aria-label="Translate into" list="nova-languages" placeholder="English"
+        value={settings.translate_to} onChange={(e) => set("translate_to", e.target.value)} />
+      <datalist id="nova-languages">
+        {["English", "Spanish", "French", "German", "Portuguese", "Italian", "Hindi", "Chinese", "Japanese", "Korean", "Arabic", "Russian"]
+          .map((language) => <option key={language} value={language} />)}
+      </datalist>
       <label>Focus mode distractions</label>
       <textarea className="task-input" aria-label="Distractions" rows={3} placeholder="Blank uses YouTube, Reddit, X, TikTok, Netflix, Steam, Discord…"
         value={settings.focus_distractions} onChange={(e) => set("focus_distractions", e.target.value)} />

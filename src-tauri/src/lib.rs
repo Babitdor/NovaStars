@@ -22,6 +22,7 @@ mod companion;
 #[cfg(windows)]
 mod computer;
 mod conversation;
+mod day;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
@@ -38,6 +39,8 @@ mod memory;
 mod motion;
 #[cfg(windows)]
 mod perception;
+#[cfg(windows)]
+mod receipts;
 mod reminders;
 mod safety;
 #[cfg(windows)]
@@ -47,6 +50,8 @@ mod tasks;
 mod screen_tools;
 mod shortcuts;
 mod skills;
+mod stuck;
+mod teach;
 mod sync;
 mod tools;
 #[cfg(windows)]
@@ -194,6 +199,10 @@ mod follow {
                 (72, keys.snip, "Snip from the panel instead."),
                 (73, keys.ask, "Hold Alt over the region instead."),
                 (74, keys.live, "Start a Live call from the panel instead."),
+                // The selection arc's three actions, for the keyboard (the arc can't take focus).
+                (75, crate::shortcuts::parse("Ctrl+Alt+1").expect("fixed chord"), "Click Translate instead."),
+                (76, crate::shortcuts::parse("Ctrl+Alt+2").expect("fixed chord"), "Click Search instead."),
+                (77, crate::shortcuts::parse("Ctrl+Alt+3").expect("fixed chord"), "Click Explain instead."),
             ] {
                 unsafe {
                     let _ = UnregisterHotKey(None, id);
@@ -235,6 +244,9 @@ mod follow {
             let ask = pressed == 73;
             if pressed == 74 {
                 let _ = window.emit("nova-live-toggle", ());
+            }
+            if (75..=77).contains(&pressed) {
+                let _ = window.emit("nova-selection-key", pressed - 75);
             }
             // Handled before the hidden-window bail-out below: the whole point of this chord is
             // that it works without opening the panel first.
@@ -772,7 +784,7 @@ async fn split_task_step(app: AppHandle, id: u64) -> Result<tasks::TaskBoard, St
 
 #[tauri::command]
 fn load_settings(app: AppHandle) -> llm::Settings {
-    current_settings(&app)
+    current_settings(&app).adopt_legacy_cloud()
 }
 
 /// The line the panel shows under the palette. The switch is checked here as well as in
@@ -941,7 +953,7 @@ async fn ask_companion(
     let memory_path = conversation_path(&app).ok();
     let action_name = action.as_str().to_string();
     let memory_prompt = prompt.clone();
-    let mode = if conversational {
+    let mode = if conversational || action == companion::Action::Search {
         companion::RequestMode::MainAgent
     } else {
         companion::RequestMode::SingleShot
@@ -1167,6 +1179,28 @@ fn list_memories(app: AppHandle) -> Result<String, String> {
     }
 }
 
+fn brain_for(app: &AppHandle) -> Result<brain::Brain, String> {
+    brain::resolve(&current_settings(app).second_brain)?
+        .ok_or_else(|| "Set a Second Brain folder (Setup → Second brain) so Nova has somewhere to keep memories.".to_string())
+}
+
+/// The Memory page's cards: everything Nova keeps about the user, editable and deletable.
+#[tauri::command]
+fn memory_cards(app: AppHandle) -> Result<Vec<memory::Entry>, String> {
+    memory::all(&brain_for(&app)?)
+}
+
+#[tauri::command]
+fn memory_edit(app: AppHandle, id: String, title: Option<String>, details: Option<String>, status: Option<String>) -> Result<memory::Entry, String> {
+    let status = status.map(|raw| memory::Status::parse(&raw)).transpose()?;
+    memory::update(&brain_for(&app)?, &id, memory::Patch { title, details, status, tags: None, due: None })
+}
+
+#[tauri::command]
+fn memory_forget(app: AppHandle, id: String) -> Result<(), String> {
+    memory::forget(&brain_for(&app)?, &id)
+}
+
 /// A plain-text report for bug reports: versions, switches and what is installed. Keys are
 /// replaced by "set"/"blank" and never written.
 #[tauri::command]
@@ -1268,6 +1302,82 @@ async fn install_skill_link(app: AppHandle, source: String) -> Result<String, St
     .map_err(|e| e.to_string())?
 }
 
+/// What a finished recording became.
+#[derive(Serialize)]
+struct Taught {
+    slug: String,
+    name: String,
+    description: String,
+    steps: String,
+    /// The plain recording, so the user can see what was captured.
+    recorded: Vec<String>,
+}
+
+/// "Watch me do this once": start noting clicks and keys.
+#[cfg(windows)]
+#[tauri::command]
+fn teach_start(app: AppHandle, title: String) -> Result<(), String> {
+    teach::start(&title)?;
+    let _ = app.emit("nova-teach", serde_json::json!({ "recording": true, "steps": 0 }));
+    Ok(())
+}
+
+/// Stop watching and turn the recording into a skill (named by the model when one is reachable).
+#[cfg(windows)]
+#[tauri::command]
+async fn teach_stop(app: AppHandle) -> Result<Taught, String> {
+    let (title, steps) = teach::stop()?;
+    let _ = app.emit("nova-teach", serde_json::json!({ "recording": false, "steps": 0 }));
+    tauri::async_runtime::spawn_blocking(move || make_skill(&app, &title, &steps))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// The agent's `stop_watching`: the same skill-making, said back as one line.
+#[cfg(windows)]
+pub(crate) fn make_skill_for_tool(app: &AppHandle, title: &str, steps: &[teach::Step]) -> Result<String, String> {
+    make_skill(app, title, steps).map(|taught| format!(
+        "Learned it as the skill \"{}\" ({} steps recorded). From now on, when asked to {}, read it with use_skill and repeat it with the computer tool.",
+        taught.name, taught.recorded.len(), taught.description.to_lowercase()))
+}
+
+#[cfg(windows)]
+fn make_skill(app: &AppHandle, title: &str, steps: &[teach::Step]) -> Result<Taught, String> {
+    if steps.is_empty() {
+        return Err("Nova didn't see any clicks or typing to learn from.".into());
+    }
+    let recorded: Vec<String> = steps.iter().map(teach::Step::line).collect();
+    let settings = current_settings(app);
+    let written = companion::route_saved(&settings).ok().and_then(|routed| {
+        let request = llm::build_request(&routed, "You turn a recording of someone using their computer into a short, reusable how-to.", &teach::skill_prompt(title, steps));
+        llm::send(request).ok().and_then(|raw| llm::extract_content(&raw).ok()).and_then(|text| teach::parse_skill(&text))
+    });
+    // No model reachable: the plain recording is still a skill Nova can follow.
+    let (name, description, body) = written.unwrap_or_else(|| (
+        if title.trim().is_empty() { "Recorded steps".to_string() } else { title.trim().to_string() },
+        "Repeat what the user showed Nova".to_string(),
+        recorded.iter().enumerate().map(|(i, line)| format!("{}. {line}", i + 1)).collect::<Vec<_>>().join("\n"),
+    ));
+    let body = format!("{body}\n\nUse the computer tool for these steps, naming targets by their visible text, and check the screenshot after each batch.");
+    let slug = skills::save(&data_dir(app)?, &name, &description, &body)?;
+    Ok(Taught { slug, name, description, steps: body, recorded })
+}
+
+/// The receipts timeline, newest first.
+#[cfg(windows)]
+#[tauri::command]
+fn receipts_list(app: AppHandle) -> Result<Vec<receipts::Receipt>, String> {
+    let mut all = receipts::load(&data_dir(&app)?);
+    all.reverse();
+    Ok(all)
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn receipt_undo(app: AppHandle, id: u64) -> Result<String, String> {
+    receipts::undo(&app, id)
+}
+
 #[tauri::command]
 fn list_agents() -> Vec<agents::Run> {
     agents::list()
@@ -1320,9 +1430,31 @@ fn is_speaking() -> bool {
 /// the window in front is looked at on the same beat.
 fn spawn_scheduler(app: AppHandle) {
     let mut tick: u64 = 0;
+    let mut stuck = stuck::Tracker::default();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(15));
         tick += 1;
+        #[cfg(windows)]
+        if teach::recording() {
+            if teach::overdue() {
+                if let Ok((title, steps)) = teach::stop() {
+                    let _ = app.emit("nova-teach", serde_json::json!({ "recording": false, "steps": 0 }));
+                    let result = make_skill(&app, &title, &steps).map(|taught| taught.name);
+                    let _ = app.emit("nova-taught", result.unwrap_or_else(|e| e));
+                }
+            } else {
+                let _ = app.emit("nova-teach", serde_json::json!({ "recording": true, "steps": teach::count() }));
+            }
+        }
+        // Notice when the user is stuck — once (see stuck.rs).
+        #[cfg(windows)]
+        if current_settings(&app).notice_stuck {
+            if let Some(offer) = stuck::tick(&mut stuck) {
+                let _ = app.emit("nova-stuck", &offer);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = &mut stuck;
         // Sync every two minutes when a folder and passphrase are set; a failure is reported once
         // per change of message, not every round.
         if tick % 8 == 1 {
@@ -1337,6 +1469,10 @@ fn spawn_scheduler(app: AppHandle) {
         if let Ok(data) = data_dir(&app) {
             for reminder in reminders::take_due(&data, chrono::Local::now()) {
                 let _ = app.emit("nova-reminder", &reminder);
+            }
+            #[cfg(windows)]
+            if let Some(card) = day::tick(&app, &data) {
+                let _ = app.emit("nova-day", &card);
             }
         }
         #[cfg(windows)]
@@ -1411,6 +1547,9 @@ pub fn run() {
             list_skills,
             delete_skill,
             list_memories,
+            memory_cards,
+            memory_edit,
+            memory_forget,
             save_diagnostics,
             default_brain_path,
             remember_about,
@@ -1421,6 +1560,14 @@ pub fn run() {
             #[cfg(windows)]
             save_card_image,
             list_agents,
+            #[cfg(windows)]
+            teach_start,
+            #[cfg(windows)]
+            teach_stop,
+            #[cfg(windows)]
+            receipts_list,
+            #[cfg(windows)]
+            receipt_undo,
             send_agent,
             test_connection,
             run_sync,

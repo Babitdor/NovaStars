@@ -65,6 +65,13 @@ pub(crate) fn draw(app: &AppHandle, args: &Value) -> Result<Outcome, String> {
         .map(|(index, mark)| resolver.mark(mark).map_err(|error| format!("Mark {index}: {error}")))
         .collect::<Result<Vec<_>, String>>()?;
     let count = resolved.len();
+    let says: Vec<Option<String>> = marks
+        .iter()
+        .map(|mark| mark.get("say").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(240).collect()))
+        .collect();
+    if says.iter().any(Option::is_some) {
+        return narrate(app, resolved, says, keep * 1000, append);
+    }
     show_desktop_marks(app, resolved, keep * 1000, append);
     Ok(Outcome {
         content: format!("Drew {count} mark{} on the screen for {keep} seconds. Esc clears it.", if count == 1 { "" } else { "s" }),
@@ -264,6 +271,80 @@ impl Resolver<'_> {
         }
         Ok(Value::Object(out))
     }
+}
+
+/// A pen, not a panel: marks appear one at a time, each as Nova says its line. With read-aloud
+/// off, the line shows as a caption beside the mark instead. Runs to the end before the agent's
+/// own reply, so the two never talk over each other; Esc stops it between marks.
+fn narrate(app: &AppHandle, marks: Vec<Value>, says: Vec<Option<String>>, keep_ms: u64, append: bool) -> Result<Outcome, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    static NEXT: AtomicU64 = AtomicU64::new(1 << 40);
+    let settings = crate::current_settings(app);
+    let speaking = settings.speak_replies;
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    if speaking {
+        // The renderer plays only the reply it was last told about; this narration is one.
+        let _ = app.emit("nova-reply", json!({ "id": id, "text": "" }));
+    }
+    let mut seq = 0u32;
+    let mut shown = 0;
+    for (index, (mut mark, say)) in marks.into_iter().zip(says).enumerate() {
+        if crate::computer::interrupted() {
+            break;
+        }
+        if !speaking {
+            if let Some(line) = &say {
+                mark["caption"] = json!(line);
+            }
+        }
+        show_desktop_marks(app, vec![mark], keep_ms, append || index > 0);
+        shown += 1;
+        match (speaking, say) {
+            (true, Some(line)) => match crate::tts::speak(&line, &settings).0 {
+                crate::tts::Speech::Audio(audio) => {
+                    let seconds = audio_seconds(&audio, &line);
+                    let _ = app.emit("nova-speech-chunk", json!({ "id": id, "seq": seq, "mime": audio.mime, "base64": audio.base64 }));
+                    seq += 1;
+                    std::thread::sleep(Duration::from_secs_f64(seconds + 0.15));
+                }
+                crate::tts::Speech::System => {
+                    // The Windows voice says it itself; wait for it to start, then to finish.
+                    let start = Instant::now();
+                    while !crate::desktop::SYSTEM_SPEAKING.load(Ordering::Acquire) && start.elapsed() < Duration::from_millis(800) {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    while crate::desktop::SYSTEM_SPEAKING.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(30) {
+                        if crate::computer::interrupted() {
+                            crate::tts::stop_streaming();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            },
+            (false, Some(line)) => std::thread::sleep(Duration::from_millis(900 + 45 * line.chars().count().min(160) as u64)),
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+    Ok(Outcome {
+        content: format!(
+            "Drew and {} {shown} mark{} on the screen. The user has seen and heard the explanation, so reply with one short sentence at most.",
+            if speaking { "narrated" } else { "captioned" },
+            if shown == 1 { "" } else { "s" }
+        ),
+        image: None,
+    })
+}
+
+/// How long a synthesized line plays: exact for Kokoro's 24 kHz 16-bit WAV, estimated otherwise.
+fn audio_seconds(audio: &crate::tts::Audio, text: &str) -> f64 {
+    if audio.mime == "audio/wav" {
+        let bytes = audio.base64.len() * 3 / 4;
+        return bytes.saturating_sub(44) as f64 / 48_000.0;
+    }
+    (text.chars().count() as f64 / 14.0).max(0.8)
 }
 
 /// Projects desktop-pixel marks into each overlay's own monitor (0-10000 of that monitor) and

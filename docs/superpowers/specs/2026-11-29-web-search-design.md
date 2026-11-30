@@ -61,13 +61,13 @@ These paths remain single-shot:
 
 ### Search
 
-1. The model calls `web_search` with a query of at most 256 characters and a result count from 1 to 5.
+1. The model calls `web_search` with a query of at most 256 characters after preparation and a result count from 1 to 5.
 2. Nova sends the encoded query to `https://html.duckduckgo.com/html/`.
 3. Nova parses up to the requested number of title, URL, and snippet fields.
 4. If the request fails or yields no usable results, Nova repeats the query against `https://www.bing.com/search?format=rss`.
 5. Nova returns a compact numbered text result containing titles, URLs, and snippets.
 
-Exact bounds: 256-character query, 1–5 results, 8-second request timeout, 512 KB response body, 12 KB total tool output, 200-character titles, 500-character snippets, and 2,048-character result URLs.
+Exact bounds: 256-character query after trimming, 1–5 results, 8-second request timeout, 512 KB response body, 12 KB total tool output, 200-character titles, 500-character snippets, and 2,048-character result URLs.
 
 Search uses fixed HTTPS endpoints, redirect refusal, a bounded response body, and a compact output cap. Queries are never interpolated into arbitrary request URLs. Every result URL is normalized and required to be credential-free HTTP(S); malformed or unsafe results are discarded. Tests use a private injectable transport/endpoint helper while production calls remain fixed constants.
 
@@ -95,6 +95,7 @@ Search uses fixed HTTPS endpoints, redirect refusal, a bounded response body, an
 ## Error behavior
 
 - Invalid queries, provider failures, empty results, blocked URLs, unreadable content, and timeouts return text tool results.
+- Over-long supplied text is trimmed to the leading sentence(s) that fit the query budget instead of refused, so a long highlighted passage is still searchable.
 - The model can retry, use the fallback search engine, choose another source, or explain the limitation.
 - Web-tool errors do not discard the user's answer or create modal error dialogs.
 - The existing ten-round agent limit and the per-run web budget bound repeated searches.

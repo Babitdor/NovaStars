@@ -1134,3 +1134,63 @@ textarea.task-input { min-height: 78px; resize: vertical; line-height: 1.5; }
 .link:hover { color: var(--paper); text-decoration: underline; }
 .ghost.danger { align-self: flex-start; color: var(--proof-text); }
 .ghost.danger:hover:not(:disabled) { background: rgba(185, 111, 110, 0.14); color: var(--proof-text); }
+
+/* Translate's language chips are words, not icons; the picker sits in the action row. */
+.answer-actions.language-chips .ghost { width: auto; padding: 2px 7px; color: var(--text); font-size: 11px; }
+.bubble-select {
+  height: 22px; padding: 0 4px; font: inherit; font-size: 10.5px;
+  color: var(--text); background: var(--field); border: 1px solid var(--rule); border-radius: var(--r);
+}
+
+/* The dot's progress ring: a hairline track, the done fraction struck in the accent. */
+.avatar-coin.has-ring::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: conic-gradient(var(--accent) calc(var(--ring) * 1turn), var(--rule) 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px));
+}
+
+/* One bubble shape: what it is (and where from), the answer, one row of actions. */
+.bubble-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; margin-bottom: 2px; }
+.bubble-kind { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bubble-app { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.route-choice { grid-template-columns: 1fr 1fr 1fr; }
+
+/* Memory you can see: one plate per memory, editable in place. */
+.memory-cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.memory-card { display: flex; flex-direction: column; gap: 4px; padding: 8px; border: 1px solid var(--rule); background: var(--fill); }
+.memory-card.done .memory-title { text-decoration: line-through; color: var(--muted); }
+.memory-meta { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.memory-title, .memory-details { width: 100%; font: inherit; color: var(--text); background: transparent; border: 1px solid transparent; padding: 3px 4px; }
+.memory-title { font-size: 13px; }
+.memory-details { font-size: 12px; color: var(--muted); resize: vertical; }
+.memory-title:focus, .memory-details:focus { border-color: var(--field); outline: none; }
+.ghost.danger { color: var(--proof-text); }
+
+/* Receipts: a quiet ledger, one plate per step. */
+.receipts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.receipt { display: flex; flex-direction: column; gap: 3px; padding: 7px 8px; border-left: 2px solid var(--accent); background: var(--fill); }
+.receipt.undone { border-left-color: var(--rule); opacity: 0.6; }
+.receipt-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.receipt-summary { font-size: 12px; color: var(--text); overflow-wrap: anywhere; }
+.receipt-result { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.receipt-thumb { width: 100%; max-width: 240px; border: 1px solid var(--rule); align-self: flex-start; }
+.receipt .ghost { align-self: flex-start; }
+
+/* Body doubling: while Nova sits with you, the dot breathes slowly — present, not demanding. */
+.avatar-coin.sitting { animation: sit-breathe 5.5s ease-in-out infinite; }
+@keyframes sit-breathe { 0%, 100% { filter: none; } 50% { filter: drop-shadow(0 0 6px var(--accent)); } }
+@media (prefers-reduced-motion: reduce) { .avatar-coin.sitting { animation: none; } }
+.ghost.on { color: var(--accent); }
+
+/* Teach by showing: an unmissable "watching" state, on the dot and atop the panel. */
+.teach-bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--proof); color: var(--text); font-size: 12px; }
+.teach-bar span:nth-child(2) { flex: 1; }
+.teach-badge { border-color: var(--proof); color: var(--proof-text); }
+.teach-live { align-items: center; }
+.taught { display: flex; flex-direction: column; gap: 4px; padding: 8px; border-left: 2px solid var(--accent); background: var(--fill); font-size: 12px; }
+.taught ol { margin: 4px 0 0; padding-left: 18px; color: var(--muted); }

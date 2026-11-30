@@ -7,6 +7,13 @@ pub struct TaskStep {
     pub id: u64,
     pub text: String,
     pub done: bool,
+    /// When it was finished (unix seconds), for the evening's "here's what you finished".
+    #[serde(default)]
+    pub done_at: Option<i64>,
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or_default()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -47,7 +54,7 @@ impl TaskState {
             .filter_map(|t| clean(t))
             .take(MAX_STEPS)
             .enumerate()
-            .map(|(i, text)| TaskStep { id: i as u64 + 1, text, done: false })
+            .map(|(i, text)| TaskStep { id: i as u64 + 1, text, done: false, done_at: None })
             .collect::<Vec<_>>();
         let note = if steps.is_empty() { NOTE_EMPTY } else { NOTE_START };
         Self {
@@ -85,6 +92,7 @@ impl TaskState {
     pub fn complete_current(&mut self) -> Option<TaskStep> {
         let step = self.current()?.clone();
         self.steps[self.cursor].done = true;
+        self.steps[self.cursor].done_at = Some(now());
         self.history.push(step.id);
         self.settle();
         self.note = Some(if self.is_finished() { NOTE_DONE_ALL } else { NOTE_DONE_ONE }.to_string());
@@ -109,6 +117,7 @@ impl TaskState {
         while let Some(id) = self.history.pop() {
             if let Some(step) = self.steps.iter_mut().find(|s| s.id == id && s.done) {
                 step.done = false;
+                step.done_at = None;
                 self.settle();
                 self.note = Some(NOTE_UNDO.to_string());
                 return true;
@@ -128,7 +137,7 @@ impl TaskState {
         let smaller: Vec<TaskStep> = texts
             .into_iter()
             .map(|text| {
-                let step = TaskStep { id, text, done: false };
+                let step = TaskStep { id, text, done: false, done_at: None };
                 id += 1;
                 step
             })
@@ -147,6 +156,7 @@ impl TaskState {
             return false;
         }
         step.done = done;
+        step.done_at = done.then(now);
         if done {
             self.history.push(id);
         } else {
@@ -182,10 +192,15 @@ impl TaskState {
             return false;
         }
         let id = self.next_id();
-        self.steps.push(TaskStep { id, text, done: false });
+        self.steps.push(TaskStep { id, text, done: false, done_at: None });
         self.settle();
         self.note = None;
         true
+    }
+
+    /// Steps finished at or after `since` (unix seconds).
+    pub fn done_since(&self, since: i64) -> usize {
+        self.steps.iter().filter(|s| s.done && s.done_at.is_some_and(|at| at >= since)).count()
     }
 
     /// One line for the agent: goal, progress and the revealed step.

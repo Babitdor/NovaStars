@@ -180,6 +180,11 @@ fn glide(to: POINT) -> Result<(), String> {
     Ok(())
 }
 
+/// Esc was pressed during this request (narration and computer use both stop on it).
+pub fn interrupted() -> bool {
+    stopped()
+}
+
 fn stopped() -> bool {
     STOP.load(Ordering::Acquire) || unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0
 }

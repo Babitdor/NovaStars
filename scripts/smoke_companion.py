@@ -412,9 +412,11 @@ def main():
             page.wait_for_function("""() => calls.some(({cmd, args}) =>
                 cmd === 'set_expanded' && args.expanded && args.width === 228)""")
             page.get_by_role("button", name="Translate", exact=True).click()
-            # Dots first: the answer is still in flight when the bubble appears.
-            expect(page.locator(".thinking-dots")).to_be_visible()
+            # Dots, or the answer already streaming in: the bubble appears while it's in flight.
+            expect(page.locator(".thinking-dots, .answer-text").first).to_be_visible()
             page.wait_for_function("calls.some(c => c.cmd === 'ask_companion' && c.args.action === 'translate')")
+            # Translate names its target language (the user's setting, English by default).
+            assert page.evaluate("calls.filter(c => c.cmd === 'ask_companion').at(-1).args.prompt") == "Translate into English."
             assert page.evaluate("calls.filter(c => c.cmd === 'ask_companion').at(-1).args.context") == "const total = price * count;"
             expect(page.locator(".arc-bubble")).to_have_count(0)
             # The answer lands in the bubble; the panel must not open over the text you selected.
@@ -442,8 +444,14 @@ def main():
             expect(page.locator(".answer-bubble")).to_have_count(0)
             page.evaluate(f"fireNova('nova-selection', {selected})")
             page.get_by_role("button", name="Search", exact=True).click()
+            # Search answers in the bubble like a companion; the browser is one click away.
+            page.wait_for_function("calls.some(c => c.cmd === 'ask_companion' && c.args.action === 'search')")
+            assert page.evaluate("calls.filter(c => c.cmd === 'ask_companion').at(-1).args.context") == "const total = price * count;"
+            expect(page.get_by_role("button", name="Replace", exact=True)).to_have_count(0)
+            page.get_by_role("button", name="Open in browser", exact=True).click()
             page.wait_for_function("calls.some(c => c.cmd === 'search_text')")
             assert page.evaluate("calls.filter(c => c.cmd === 'search_text').at(-1).args.text") == "const total = price * count;"
+            page.evaluate("fireNova('nova-dismiss')")
             # A selection that goes away closes the arc by itself.
             page.evaluate(f"fireNova('nova-selection', {selected})")
             expect(page.locator(".arc-bubble")).to_have_count(3)

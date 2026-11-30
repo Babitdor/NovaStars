@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { theme } from "./theme";
 
 // One mark the agent drew. Positions (and w, h) are 0-10000 of THIS overlay's monitor — Rust
 // already projected them, so nothing here knows the desktop geometry. Shapes and text only:
@@ -9,6 +10,8 @@ type Mark = {
   kind: string;
   x: number; y: number; x2?: number; y2?: number; w?: number; h?: number;
   text?: string; n?: number; tone?: string;
+  /** The narration line, shown when it isn't spoken. */
+  caption?: string;
   items?: string[];
   points?: [number, number][];
   nodes?: { id: string; text: string; x: number; y: number }[];
@@ -16,13 +19,15 @@ type Mark = {
 };
 type Placed = Mark & { start: number };
 
-const TONES: Record<string, string> = {
-  teal: "#2dd4bf", amber: "#fbbf24", coral: "#f0956b", lilac: "#c5b4f0",
-  sky: "#7dd3fc", lime: "#a3e635", red: "#f87171", white: "#f8fafc",
+// One visual language: the overlay paints with the skin's tokens (see theme.ts), square
+// plates and hairlines like the panel. Tones step through the same warm family.
+const tones = (): Record<string, string> => {
+  const t = theme();
+  return { teal: t.accent, amber: "#e8a06a", coral: t.proof, lilac: "#c9b8d8", sky: t.text, lime: t.live, red: t.proof, white: t.text };
 };
-const HALO = "rgba(8, 13, 35, 0.85)";
-const PANEL = "rgba(12, 17, 38, 0.94)";
-const FONT = "'Segoe UI', system-ui, sans-serif";
+const HALO = () => `${theme().ground}d9`;
+const PANEL = () => `${theme().panel}f0`;
+const FONT = () => theme().body;
 const STAGGER = 230, DURATION = 420, FADE = 500;
 
 const ease = (t: number) => 1 - Math.pow(1 - Math.min(1, Math.max(0, t)), 3);
@@ -41,8 +46,9 @@ function wrap(ctx: CanvasRenderingContext2D, text: string, width: number) {
 }
 
 function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  void r;
   ctx.beginPath();
-  ctx.roundRect(x, y, w, h, r);
+  ctx.rect(x, y, w, h);
 }
 
 /** A stroke revealed along its length: two slightly offset passes read as a pen, not a plotter. */
@@ -93,11 +99,11 @@ function curve(a: [number, number], b: [number, number], bend = 0.22): [number, 
 function text(ctx: CanvasRenderingContext2D, value: string, x: number, y: number, size: number, color: string, weight = 600) {
   // Saved: the halo stroke must not leak into the lines drawn after a label.
   ctx.save();
-  ctx.font = `${weight} ${size}px ${FONT}`;
+  ctx.font = `${weight} ${size}px ${FONT()}`;
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
   ctx.lineWidth = 4;
-  ctx.strokeStyle = HALO;
+  ctx.strokeStyle = HALO();
   ctx.strokeText(value, x, y);
   ctx.fillStyle = color;
   ctx.fillText(value, x, y);
@@ -106,7 +112,7 @@ function text(ctx: CanvasRenderingContext2D, value: string, x: number, y: number
 
 /** A panel of wrapped text (note, callout) clamped onto the canvas; returns its box. */
 function panel(ctx: CanvasRenderingContext2D, body: string, x: number, y: number, width: number, w: number, h: number, style: "note" | "dark", ink: string) {
-  ctx.font = `500 15px ${FONT}`;
+  ctx.font = `500 15px ${FONT()}`;
   const lines = wrap(ctx, body, width - 24);
   const height = lines.length * 21 + 22;
   const bx = Math.min(Math.max(8, x), w - width - 8), by = Math.min(Math.max(8, y), h - height - 8);
@@ -115,12 +121,12 @@ function panel(ctx: CanvasRenderingContext2D, body: string, x: number, y: number
   ctx.shadowBlur = 14;
   ctx.shadowOffsetY = 4;
   roundRect(ctx, bx, by, width, height, style === "note" ? 4 : 10);
-  ctx.fillStyle = style === "note" ? "#fff1a8" : PANEL;
+  ctx.fillStyle = style === "note" ? theme().text : PANEL();
   ctx.fill();
   ctx.restore();
   if (style === "dark") { ctx.lineWidth = 1.5; ctx.strokeStyle = ink; roundRect(ctx, bx, by, width, height, 10); ctx.stroke(); }
-  ctx.fillStyle = style === "note" ? "#3a2e05" : "#fff4df";
-  ctx.font = `500 15px ${FONT}`;
+  ctx.fillStyle = style === "note" ? theme().ground : theme().text;
+  ctx.font = `500 15px ${FONT()}`;
   ctx.textBaseline = "top";
   lines.forEach((line, i) => ctx.fillText(line, bx + 12, by + 11 + i * 21));
   return { bx, by, width, height };
@@ -128,7 +134,7 @@ function panel(ctx: CanvasRenderingContext2D, body: string, x: number, y: number
 
 function drawMark(ctx: CanvasRenderingContext2D, m: Mark, p: number, w: number, h: number) {
   const X = (v = 0) => (v / 10000) * w, Y = (v = 0) => (v / 10000) * h;
-  const ink = TONES[m.tone ?? "teal"] ?? TONES.teal;
+  const ink = tones()[m.tone ?? "teal"] ?? theme().accent;
   const [x, y] = [X(m.x), Y(m.y)];
   ctx.strokeStyle = ink;
   ctx.fillStyle = ink;
@@ -158,7 +164,7 @@ function drawMark(ctx: CanvasRenderingContext2D, m: Mark, p: number, w: number, 
         ctx.fillStyle = `rgba(5, 8, 26, ${0.6 * reveal})`;
         ctx.beginPath();
         ctx.rect(0, 0, w, h);
-        ctx.roundRect(x - 6, y - 6, bw + 12, bh + 12, 12);
+        ctx.rect(x - 6, y - 6, bw + 12, bh + 12);
         ctx.fill("evenodd");
         ctx.restore();
         ctx.lineWidth = 2; ctx.globalAlpha *= reveal; roundRect(ctx, x - 6, y - 6, bw + 12, bh + 12, 12); ctx.stroke();
@@ -190,7 +196,7 @@ function drawMark(ctx: CanvasRenderingContext2D, m: Mark, p: number, w: number, 
       const strokes: [number, number][][] = m.kind === "check"
         ? [[[x - s, y], [x - s / 3, y + s * 0.7], [x + s, y - s * 0.8]]]
         : [[[x - s, y - s], [x + s, y + s]], [[x + s, y - s], [x - s, y + s]]];
-      if (m.kind === "cross") ctx.strokeStyle = TONES[m.tone ?? "red"] ?? TONES.red;
+      if (m.kind === "cross") ctx.strokeStyle = tones()[m.tone ?? "red"] ?? theme().proof;
       strokes.forEach((stroke, i) => pen(ctx, 4, () => polyline(ctx, stroke, Math.min(1, reveal * strokes.length - i))));
       break;
     }
@@ -203,7 +209,7 @@ function drawMark(ctx: CanvasRenderingContext2D, m: Mark, p: number, w: number, 
       const r = 14 * reveal;
       ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
       if (p > 0.5) {
-        ctx.fillStyle = "#0b1226"; ctx.font = `bold 15px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillStyle = theme().ground; ctx.font = `bold 15px ${FONT()}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
         ctx.fillText(String(m.n ?? 1), x, y + 1);
       }
       break;
@@ -237,12 +243,12 @@ function drawMark(ctx: CanvasRenderingContext2D, m: Mark, p: number, w: number, 
     }
     case "steps": {
       const items = m.items ?? [];
-      ctx.font = `500 14px ${FONT}`;
+      ctx.font = `500 14px ${FONT()}`;
       const width = 300, rows = items.map((item) => wrap(ctx, item, width - 56));
       const height = rows.reduce((sum, lines) => sum + lines.length * 19 + 10, 16);
       const bx = Math.min(Math.max(8, x), w - width - 8), by = Math.min(Math.max(8, y), h - height - 8);
       ctx.save(); ctx.globalAlpha *= Math.min(1, reveal * 2);
-      roundRect(ctx, bx, by, width, height, 12); ctx.fillStyle = PANEL; ctx.fill();
+      roundRect(ctx, bx, by, width, height, 12); ctx.fillStyle = PANEL(); ctx.fill();
       ctx.lineWidth = 1.5; ctx.strokeStyle = ink; ctx.stroke();
       ctx.restore();
       let cy = by + 12;
@@ -250,9 +256,9 @@ function drawMark(ctx: CanvasRenderingContext2D, m: Mark, p: number, w: number, 
         const shown = Math.min(1, Math.max(0, reveal * items.length - i));
         ctx.save(); ctx.globalAlpha *= shown;
         ctx.fillStyle = ink; ctx.beginPath(); ctx.arc(bx + 22, cy + 9, 11, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = "#0b1226"; ctx.font = `bold 12px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillStyle = theme().ground; ctx.font = `bold 12px ${FONT()}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
         ctx.fillText(String(i + 1), bx + 22, cy + 10);
-        ctx.fillStyle = "#fff4df"; ctx.font = `500 14px ${FONT}`; ctx.textAlign = "left"; ctx.textBaseline = "top";
+        ctx.fillStyle = theme().text; ctx.font = `500 14px ${FONT()}`; ctx.textAlign = "left"; ctx.textBaseline = "top";
         lines.forEach((line, j) => ctx.fillText(line, bx + 42, cy + j * 19));
         ctx.restore();
         cy += lines.length * 19 + 10;
@@ -261,7 +267,7 @@ function drawMark(ctx: CanvasRenderingContext2D, m: Mark, p: number, w: number, 
     }
     case "flow": {
       const nodes = (m.nodes ?? []).map((n) => {
-        ctx.font = `600 14px ${FONT}`;
+        ctx.font = `600 14px ${FONT()}`;
         const bw = Math.min(200, ctx.measureText(n.text).width + 28), bh = 36;
         return { ...n, cx: X(n.x), cy: Y(n.y), bw, bh };
       });
@@ -285,13 +291,23 @@ function drawMark(ctx: CanvasRenderingContext2D, m: Mark, p: number, w: number, 
         const shown = Math.min(1, Math.max(0, reveal * 2.2 - i * 0.25));
         ctx.save(); ctx.globalAlpha *= shown;
         roundRect(ctx, n.cx - n.bw / 2, n.cy - n.bh / 2, n.bw, n.bh, 10);
-        ctx.fillStyle = PANEL; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = ink; ctx.stroke();
-        ctx.fillStyle = "#fff4df"; ctx.font = `600 14px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillStyle = PANEL(); ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = ink; ctx.stroke();
+        ctx.fillStyle = theme().text; ctx.font = `600 14px ${FONT()}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
         ctx.fillText(n.text, n.cx, n.cy + 1, n.bw - 12);
         ctx.restore();
       });
       break;
     }
+  }
+  // Narration with read-aloud off: the line Nova would have said sits beside its mark.
+  if (m.caption && p > 0.4) {
+    ctx.save();
+    ctx.globalAlpha *= ease((p - 0.4) / 0.6);
+    const box = ["frame", "rect", "highlight", "spotlight", "circle"].includes(m.kind);
+    ctx.font = `500 14px ${FONT()}`;
+    const lines = wrap(ctx, m.caption, 320);
+    lines.forEach((line, k) => text(ctx, line, box ? x : x + 18, (box ? y + Y(m.h) + 8 : y + 16) + k * 19, 14, theme().text, 500));
+    ctx.restore();
   }
 }
 

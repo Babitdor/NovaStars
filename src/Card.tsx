@@ -3,12 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Markdown } from "./markdown";
 import { Icon, Pin, Maximize2, Download, X, Plus, Check } from "./icons";
+import { theme } from "./theme";
 
 // One card window: Rust holds the data, this renders and edits it. Edits go straight back with
 // update_card, so the agent sees what the user ticked or added on its next turn.
 type CardData = { id: string; kind: string; title: string; data: any };
 
-const PALETTE = ["#f0956b", "#b7d8b4", "#c5b4f0", "#8fc8e8", "#f2d17a", "#e89ab8"];
+// One visual language: cards paint with the skin's tokens (theme.ts).
 
 function Checklist({ data, save }: { data: any; save: (d: any) => void }) {
   const [draft, setDraft] = useState("");
@@ -44,16 +45,16 @@ function MindMap({ data }: { data: any }) {
       {branches.map((branch, i) => {
         const angle = (i / branches.length) * Math.PI * 2 - Math.PI / 2;
         const x = cx + Math.cos(angle) * r * 1.25, y = cy + Math.sin(angle) * r;
-        const color = PALETTE[i % PALETTE.length];
+        const color = theme().series[i % theme().series.length];
         return <g key={i} className="mm-branch" onClick={() => setOpen(open === i ? null : i)} role="button" tabIndex={0}
           onKeyDown={(e) => e.key === "Enter" && setOpen(open === i ? null : i)} aria-expanded={open === i}>
           <path d={`M${cx},${cy} Q${(cx + x) / 2},${cy} ${x},${y}`} stroke={color} strokeWidth={2.5} fill="none" opacity={0.8} />
-          <rect x={x - 62} y={y - 15} width={124} height={30} rx={15} fill="#10152f" stroke={color} strokeWidth={open === i ? 2.5 : 1.2} />
-          <text x={x} y={y + 4} textAnchor="middle" fill="#fff4df" fontSize={11.5}>{branch.label.slice(0, 22)}</text>
+          <rect x={x - 62} y={y - 15} width={124} height={30} rx={0} fill={theme().panel} stroke={color} strokeWidth={open === i ? 2.5 : 1.2} />
+          <text x={x} y={y + 4} textAnchor="middle" fill={theme().text} fontSize={11.5}>{branch.label.slice(0, 22)}</text>
         </g>;
       })}
-      <circle cx={cx} cy={cy} r={46} fill="#f0956b" />
-      <text x={cx} y={cy + 4} textAnchor="middle" fill="#3a1c12" fontSize={13} fontWeight={600}>{String(data.root).slice(0, 18)}</text>
+      <circle cx={cx} cy={cy} r={46} fill={theme().accent} />
+      <text x={cx} y={cy + 4} textAnchor="middle" fill={theme().ground} fontSize={13} fontWeight={600}>{String(data.root).slice(0, 18)}</text>
     </svg>
     {open !== null && <div className="mm-points">
       <strong>{branches[open].label}</strong>
@@ -77,11 +78,11 @@ function Chart({ data }: { data: any }) {
         const [x1, y1, x2, y2] = [Math.cos(start), Math.sin(start), Math.cos(end), Math.sin(end)].map((v, k) => (k % 2 ? 160 : 170) + v * 120);
         const path = `M170,160 L${x1},${y1} A120,120 0 ${angle > Math.PI ? 1 : 0} 1 ${x2},${y2} Z`;
         start = end;
-        return <path key={i} d={path} fill={PALETTE[i % PALETTE.length]} stroke="#10152f" strokeWidth={2} />;
+        return <path key={i} d={path} fill={theme().series[i % theme().series.length]} stroke={theme().panel} strokeWidth={2} />;
       })}
       {labels.map((label, i) => <g key={i}>
-        <rect x={330} y={50 + i * 24} width={12} height={12} rx={2} fill={PALETTE[i % PALETTE.length]} />
-        <text x={350} y={60 + i * 24} fill="#e5dccb" fontSize={12}>{label} · {values[i]}</text>
+        <rect x={330} y={50 + i * 24} width={12} height={12} rx={0} fill={theme().series[i % theme().series.length]} />
+        <text x={350} y={60 + i * 24} fill={theme().text} fontSize={12}>{label} · {values[i]}</text>
       </g>)}
     </svg>;
   }
@@ -90,19 +91,19 @@ function Chart({ data }: { data: any }) {
   const y = (v: number) => h - pad - (v / max) * (h - pad * 2);
   return <svg viewBox={`0 0 ${w} ${h}`} role="img" aria-label={`${data.type ?? "bar"} chart`}>
     {[0, 0.25, 0.5, 0.75, 1].map((f) => <g key={f}>
-      <line x1={pad} x2={w - pad} y1={y(max * f)} y2={y(max * f)} stroke="#fff4df14" />
-      <text x={pad - 6} y={y(max * f) + 4} textAnchor="end" fill="#a9a4b8" fontSize={10}>{+(max * f).toFixed(1)}</text>
+      <line x1={pad} x2={w - pad} y1={y(max * f)} y2={y(max * f)} stroke={theme().rule} />
+      <text x={pad - 6} y={y(max * f) + 4} textAnchor="end" fill={theme().muted} fontSize={10}>{+(max * f).toFixed(1)}</text>
     </g>)}
     {series.map((s, si) => data.type === "line"
-      ? <polyline key={si} fill="none" stroke={PALETTE[si % PALETTE.length]} strokeWidth={2.5}
+      ? <polyline key={si} fill="none" stroke={theme().series[si % theme().series.length]} strokeWidth={2.5}
           points={s.values.map((v, i) => `${pad + step * (i + 0.5)},${y(v)}`).join(" ")} />
       : s.values.map((v, i) => {
           const bw = (step * 0.7) / series.length;
           return <rect key={`${si}-${i}`} x={pad + step * i + step * 0.15 + bw * si} y={y(v)} width={bw - 2} height={h - pad - y(v)}
-            rx={3} fill={PALETTE[si % PALETTE.length]}><title>{`${s.name} ${labels[i]}: ${v}`}</title></rect>;
+            rx={0} fill={theme().series[si % theme().series.length]}><title>{`${s.name} ${labels[i]}: ${v}`}</title></rect>;
         }))}
-    {labels.map((label, i) => <text key={i} x={pad + step * (i + 0.5)} y={h - pad + 16} textAnchor="middle" fill="#d2c7b3" fontSize={11}>{label.slice(0, 12)}</text>)}
-    {series.length > 1 && series.map((s, si) => <text key={si} x={pad + si * 110} y={16} fill={PALETTE[si % PALETTE.length]} fontSize={12}>● {s.name}</text>)}
+    {labels.map((label, i) => <text key={i} x={pad + step * (i + 0.5)} y={h - pad + 16} textAnchor="middle" fill={theme().muted} fontSize={11}>{label.slice(0, 12)}</text>)}
+    {series.length > 1 && series.map((s, si) => <text key={si} x={pad + si * 110} y={16} fill={theme().series[si % theme().series.length]} fontSize={12}>● {s.name}</text>)}
   </svg>;
 }
 
@@ -148,9 +149,9 @@ function Model3D({ data }: { data: any }) {
       renderer.setSize(el.clientWidth, el.clientHeight);
       el.appendChild(renderer.domElement);
       const scene = new THREE.Scene();
-      scene.background = new THREE.Color("#0c1126");
+      scene.background = new THREE.Color(theme().ground);
       const camera = new THREE.PerspectiveCamera(45, el.clientWidth / el.clientHeight, 0.1, 200);
-      scene.add(new THREE.HemisphereLight("#fff4df", "#1a1f3d", 1.2));
+      scene.add(new THREE.HemisphereLight(theme().text, theme().panel, 1.2));
       const sun = new THREE.DirectionalLight("#ffffff", 1.6);
       sun.position.set(5, 8, 6);
       scene.add(sun);
@@ -162,7 +163,7 @@ function Model3D({ data }: { data: any }) {
           : part.shape === "cylinder" ? new THREE.CylinderGeometry(sx / 2, sx / 2, sy, 32)
           : part.shape === "cone" ? new THREE.ConeGeometry(sx / 2, sy, 32)
           : new THREE.BoxGeometry(sx, sy, sz);
-        const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: part.color ?? PALETTE[i % PALETTE.length], roughness: 0.45, metalness: 0.2 }));
+        const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: part.color ?? theme().series[i % theme().series.length], roughness: 0.45, metalness: 0.2 }));
         const [x, y, z] = (part.at ?? [0, 0, 0]).map(Number);
         mesh.position.set(x, y, z);
         if (part.rotate) mesh.rotation.set(...(part.rotate as [number, number, number]).map((d) => (d * Math.PI) / 180) as [number, number, number]);

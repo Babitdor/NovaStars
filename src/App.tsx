@@ -127,6 +127,8 @@ export default function App() {
 
   const statusLabel = paused ? "Paused" : mode === "follow" ? "Following" : "Pinned";
   const doneCount = task ? task.steps.filter((s) => s.done).length : 0;
+  // Shown only while there's a step to do; a finished task stops wearing a ring.
+  const ring = task && task.steps.length > 0 && currentStep(task) ? doneCount / task.steps.length : null;
   // Happy is a short reaction to a fresh answer, not a permanent mood.
   // The face follows what Nova just said: a grin for good news, a frown for bad, briefly.
   const [mood, setMood] = useState<Emotion | null>(null);
@@ -138,10 +140,75 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [companion.replyId]);
   const happy = mood === "happy";
+
+  // Teach by showing: Rust says when it's watching (and how many steps so far).
+  const [teaching, setTeaching] = useState<{ recording: boolean; steps: number } | null>(null);
+  useEffect(() => {
+    const offs = [
+      listen<{ recording: boolean; steps: number }>("nova-teach", ({ payload }) => setTeaching(payload.recording ? payload : null)),
+      listen<string>("nova-taught", ({ payload }) => companionNow.current.nudge("Learned it", `Watching stopped after 10 minutes. ${payload}`, [], false)),
+    ];
+    return () => offs.forEach((off) => void off.then((dispose) => dispose()));
+  }, []);
+
+
+  // The day's shape and "you seem stuck" arrive from Rust's clock as cards by the dot.
+  const companionNow = useRef(companion);
+  companionNow.current = companion;
+  useEffect(() => {
+    const plan = () => { setTab("companion"); setOpen(true); companionNow.current.send(
+      "Help me plan today. Look at my reminders and tasks, then suggest an order with one small next step for each.") };
+    const offs = [
+      listen<{ kind: string; title: string; text: string }>("nova-day", ({ payload }) => companionNow.current.nudge(payload.title, payload.text,
+        payload.kind === "morning" ? [{ label: "Plan my day", run: plan }, { label: "Thanks", run: () => {} }] : [{ label: "Thanks", run: () => {} }])),
+      listen<{ title: string; text: string; ask: string }>("nova-stuck", ({ payload }) => companionNow.current.nudge(payload.title, payload.text, [
+        { label: "Yes, help", run: () => { setTab("companion"); setOpen(true); companionNow.current.send(payload.ask); } },
+        { label: "Not now", run: () => {} },
+      ], false)),
+    ];
+    return () => offs.forEach((off) => void off.then((dispose) => dispose()));
+  }, []);
+
+  // Body doubling: Nova sits with you on one task — a focus block, a quiet check-in every
+  // CHECKIN_MINUTES, and a celebration at the end. The board is read through a ref so a tick
+  // in a task doesn't restart the check-in clock.
+  const CHECKIN_MINUTES = 10;
+  const [sitting, setSitting] = useState<number | null>(null);
+  const boardNow = useRef(board);
+  boardNow.current = board;
+  const sit = (taskId: number | null) => {
+    setSitting(taskId);
+    const sat = taskId === null ? null : board.tasks.find((t) => t.id === taskId);
+    if (sat) {
+      void invoke("start_focus", { minutes: 50, task: sat.goal }).catch(() => {});
+      companion.nudge("Sitting with you", `I'm here. Starting with: ${currentStep(sat)?.text ?? sat.goal}. I'll check in every ${CHECKIN_MINUTES} minutes.`, [], true);
+    } else {
+      void invoke("stop_focus").catch(() => {});
+    }
+  };
+  useEffect(() => {
+    if (sitting === null) return;
+    const timer = window.setInterval(() => {
+      const sat = boardNow.current.tasks.find((t) => t.id === sitting);
+      const step = currentStep(sat);
+      if (!sat || !step) return;
+      companion.nudge("Check-in", `Still with "${step.text}"?`, [
+        { label: "Done", run: () => void invoke("edit_task", { id: sat.id, edit: { kind: "done" } }).catch(() => {}) },
+        { label: "Smaller", run: () => void invoke("split_task_step", { id: sat.id }).catch(() => {}) },
+        { label: "Still on it", run: () => {} },
+      ]);
+    }, CHECKIN_MINUTES * 60_000);
+    return () => window.clearInterval(timer);
+  }, [sitting]);
   const finishedNow = Boolean(task && task.steps.length > 0 && !currentStep(task));
   const [wasFinished, setWasFinished] = useState(finishedNow);
   useEffect(() => {
     if (finishedNow && !wasFinished) {
+      if (sitting !== null && task?.id === sitting) {
+        companion.nudge("Done", `That's "${task.goal}" finished. Well done — take a breather.`, [], true);
+        setSitting(null);
+        void invoke("stop_focus").catch(() => {});
+      }
       setMood("happy");
       const timer = window.setTimeout(() => setMood(null), 2500);
       setWasFinished(true);
@@ -253,7 +320,7 @@ export default function App() {
         : "listening"
     } /></span>
     {companion.bubble ? companion.bubbleView : companion.selectionActions.map(([action, label], index) => <button key={action}
-      className={`arc-bubble arc-bubble-${index}`}
+      className={`arc-bubble arc-bubble-${index}`} aria-keyshortcuts={`Control+Alt+${index + 1}`} title={`${label} · Ctrl+Alt+${index + 1}`}
       onClick={() => companion.runSelection(action)}>{label}</button>)}
   </div>;
 
@@ -267,11 +334,16 @@ export default function App() {
         title="NovaStars · Ctrl+Alt+N"
         aria-label={companion.busy ? "Nova is thinking. Open companion" : "Open NovaStars"}
       >
-        <span className="avatar-coin">
+        {/* The ring is the active task's progress: where you are, without opening anything. */}
+        <span className={`avatar-coin${ring !== null ? " has-ring" : ""}${sitting !== null ? " sitting" : ""}`}
+          style={ring !== null ? { ["--ring" as string]: String(ring) } : undefined}
+          title={ring !== null && task ? `${task.goal}: ${doneCount} of ${task.steps.length}` : undefined}>
           <NovaAvatar emotion={emotion} />
           <span className="avatar-halo" />
           {companion.notice && <span className="avatar-badge" title={companion.notice} />}
           {companion.sharing && <span className="sharing-badge" title="Display sharing on" />}
+          {teaching && <span className="watch-badge teach-badge" aria-live="polite" title="Nova is watching to learn. Open the panel to stop.">
+            Watching · {teaching.steps}</span>}
           {companion.watch?.state === "watching" && <span className="watch-badge" aria-live="polite"
             title="Watch session in progress">Watching · {companion.watch.requests}/20</span>}
         </span>
@@ -319,6 +391,13 @@ export default function App() {
         </div>
       </header>
 
+      {teaching && <div className="teach-bar" role="status">
+        <span className="recording-dot" aria-hidden="true" />
+        <span>Watching to learn · {teaching.steps} step{teaching.steps === 1 ? "" : "s"}</span>
+        <button className="secondary" onClick={() => void invoke<{ name: string }>("teach_stop")
+          .then((taught) => companion.nudge("Learned it", `Saved the skill "${taught.name}". Ask me to do it any time.`, [], true),
+            (error) => setError(String(error)))}>Stop and learn it</button>
+      </div>}
       {!showSettings && !touring && <nav className="tab-row" aria-label="Nova tools">
         <button className="tab" aria-pressed={tab === "companion"} onClick={() => setTab("companion")}>
           <Icon icon={MessageSquare} />Companion
@@ -333,7 +412,8 @@ export default function App() {
           onRetour={() => { setShowSettings(false); setTouring(true); }} refreshMemory={companion.refreshMemory} />
       : tab === "companion" ? companion.content
       : <TasksPanel board={board} setBoard={setBoard} busy={busy} setBusy={setBusy} onError={setError}
-          onHelp={(prompt) => { setTab("companion"); companion.send(prompt); }} />}
+          onHelp={(prompt) => { setTab("companion"); companion.send(prompt); }}
+          sittingWith={sitting} onSit={sit} />}
 
       {error && <div className="error" role="alert">
         <Icon icon={TriangleAlert} /><span>{error}</span>

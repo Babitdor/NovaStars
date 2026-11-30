@@ -85,15 +85,67 @@ pub(crate) fn fetch(url: &str) -> Result<String, String> {
     Ok(truncate_chars(&text, MAX_FETCH_OUTPUT))
 }
 
-fn normalize_query(query: &str) -> Result<String, String> {
-    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
+/// Normalizes supplied text into a query the provider accepts. Whitespace is collapsed, and a
+/// longer passage becomes the leading sentence(s) that fit the budget: an over-long highlighted
+/// text should still be searchable, not sent back as a refusal the user has to shorten by hand.
+pub(crate) fn normalize_query(text: &str) -> Result<String, String> {
+    let query = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if query.is_empty() {
         return Err("Give a search query first.".into());
     }
-    if query.chars().count() > MAX_QUERY_CHARS {
-        return Err(format!("Keep the search query under {MAX_QUERY_CHARS} characters."));
+    if query.chars().count() <= MAX_QUERY_CHARS {
+        return Ok(query);
     }
-    Ok(query)
+    let mut prepared = String::new();
+    for sentence in split_sentences(&query) {
+        if prepared.is_empty() {
+            prepared = cut_query(&sentence, MAX_QUERY_CHARS);
+        } else if format!("{prepared} {sentence}").chars().count() <= MAX_QUERY_CHARS {
+            prepared = format!("{prepared} {sentence}");
+        } else {
+            break;
+        }
+    }
+    Ok(prepared)
+}
+
+/// Splits a query into sentences, keeping the terminator; the last unterminated text is flushed.
+fn split_sentences(query: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    let mut characters = query.chars().peekable();
+    while let Some(&character) = characters.peek() {
+        current.push(character);
+        characters.next();
+        if !matches!(character, '.' | '!' | '?') {
+            continue;
+        }
+        let ends = characters.peek().is_none_or(|next| next.is_whitespace());
+        if ends {
+            characters.next();
+            let sentence = current.trim().to_string();
+            if !sentence.is_empty() {
+                sentences.push(sentence);
+            }
+            current = String::new();
+        }
+    }
+    let tail = current.trim().to_string();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+    sentences
+}
+
+/// Cuts to `max` characters, backing off to the last word boundary so nothing is left mid-word.
+fn cut_query(text: &str, max: usize) -> String {
+    let mut cut: Vec<char> = text.chars().take(max).collect();
+    if cut.len() == max {
+        if let Some(position) = cut.iter().rposition(|character| *character == ' ') {
+            cut.truncate(position);
+        }
+    }
+    cut.iter().collect()
 }
 
 fn normalize_count(count: usize) -> usize {
@@ -444,9 +496,24 @@ mod tests {
     fn query_validation_and_count_clamping_are_bounded() {
         assert_eq!(normalize_query("  Rust   Tauri  ").unwrap(), "Rust Tauri");
         assert!(normalize_query("   ").is_err());
-        assert!(normalize_query(&"x".repeat(MAX_QUERY_CHARS + 1)).is_err());
         assert_eq!(normalize_count(0), 1);
         assert_eq!(normalize_count(99), MAX_RESULTS);
+    }
+
+    #[test]
+    fn long_queries_are_prepared_not_refused() {
+        // A single over-long word is cut at the character budget.
+        let prepared = normalize_query(&"x".repeat(MAX_QUERY_CHARS + 1)).unwrap();
+        assert!(prepared.chars().count() <= MAX_QUERY_CHARS, "{prepared}");
+        // A long passage keeps its leading sentence(s) that fit, instead of asking the user to
+        // shorten the highlighted text by hand.
+        let passage = "The Rust programming language is a systems language. It focuses on safety and speed. ";
+        let prepared = normalize_query(&passage.repeat(20)).unwrap();
+        assert!(prepared.chars().count() <= MAX_QUERY_CHARS, "{prepared}");
+        assert!(prepared.starts_with("The Rust programming language is a systems language."));
+        let long_wordy = "word ".repeat(100);
+        let prepared = normalize_query(&long_wordy).unwrap();
+        assert!(prepared.chars().count() <= MAX_QUERY_CHARS, "{prepared}");
     }
 
     #[test]

@@ -352,6 +352,26 @@ pub fn update(brain: &Brain, id: &str, patch: Patch) -> Result<Entry, String> {
     Ok(entry)
 }
 
+/// Every memory, newest change first: the Memory page shows them as cards.
+pub fn all(brain: &Brain) -> Result<Vec<Entry>, String> {
+    let mut entries = load_for(brain)?.entries;
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
+    Ok(entries)
+}
+
+/// Removes one memory for good. The user asked for it, so there is nothing to confirm here.
+pub fn forget(brain: &Brain, id: &str) -> Result<(), String> {
+    let _guard = LOCK.lock().expect("the memory lock never poisons");
+    let file_path = path(brain);
+    let mut file = MemoryFile::load(&file_path)?;
+    let before = file.entries.len();
+    file.entries.retain(|entry| entry.id != id);
+    if file.entries.len() == before {
+        return Err("That memory is already gone.".into());
+    }
+    file.save_unlocked(&file_path)
+}
+
 pub fn title_for(brain: &Brain, id: &str) -> Option<String> {
     load_for(brain)
         .ok()
@@ -577,6 +597,20 @@ mod tests {
 
     fn file() -> MemoryFile {
         MemoryFile::default()
+    }
+
+    #[test]
+    fn the_memory_page_lists_newest_first_and_forgets_one_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = Brain { root: dir.path().to_path_buf(), raw: None, context: None, research: None, projects: None };
+        let older = remember(&brain, Kind::Note, "Prefers dark mode", "", &[], None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let newer = remember(&brain, Kind::Project, "Ship Nova", "", &[], None).unwrap();
+        let cards = all(&brain).unwrap();
+        assert_eq!(cards.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [newer.id.as_str(), older.id.as_str()]);
+        forget(&brain, &older.id).unwrap();
+        assert_eq!(all(&brain).unwrap().len(), 1);
+        assert!(forget(&brain, &older.id).is_err(), "already gone");
     }
 
     #[test]

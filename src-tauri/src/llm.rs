@@ -147,6 +147,13 @@ pub struct Settings {
     /// How to say words the voice gets wrong, one per line: `Babitdor = bah bit door`, or IPA
     /// between slashes: `Nova = /ˈnoʊvə/`. Applies to the local Kokoro voice.
     pub pronunciations: String,
+    /// What Translate translates into by default.
+    pub translate_to: String,
+    /// The evening "here's what you finished" card, and the hour it may appear from.
+    pub evening_recap: bool,
+    pub recap_hour: u8,
+    /// Offer help once when an error dialog appears or the user seems stuck.
+    pub notice_stuck: bool,
 }
 
 impl Default for Settings {
@@ -198,6 +205,10 @@ impl Default for Settings {
             sync_passphrase: String::new(),
             route: "auto".into(),
             pronunciations: String::new(),
+            translate_to: "English".into(),
+            evening_recap: true,
+            recap_hour: 18,
+            notice_stuck: true,
         }
     }
 }
@@ -206,7 +217,24 @@ impl Settings {
     /// One place that decides what a custom action may be. The panel trims as it types and this
     /// runs again on the way to disk, so a hand-edited settings.json gets the same list and a
     /// chip can never be wider than the row it shares.
+    /// Older settings kept the cloud model in the "task planner" fields. Setup now shows only
+    /// Local and Cloud, so those values move into the Cloud fields once, where they can be seen.
+    pub fn adopt_legacy_cloud(mut self) -> Self {
+        let legacy_cloud = self.provider == Provider::Openai
+            && !self.api_key.trim().is_empty()
+            && self.cloud_base_url.trim().is_empty()
+            && self.cloud_model.trim().is_empty()
+            && self.cloud_api_key.trim().is_empty();
+        if legacy_cloud {
+            self.cloud_base_url = self.base_url.clone();
+            self.cloud_model = self.model.clone();
+            self.cloud_api_key = self.api_key.clone();
+        }
+        self
+    }
+
     pub fn sanitized(mut self) -> Self {
+        self = self.adopt_legacy_cloud();
         self.custom_actions = self
             .custom_actions
             .into_iter()
@@ -772,6 +800,17 @@ pub fn split_step(settings: &Settings, step: &str) -> Result<Vec<String>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_planner_credentials_move_into_the_cloud_fields_once() {
+        let old = Settings { base_url: "https://x.example/v1".into(), model: "m".into(), api_key: "k".into(), ..Settings::default() };
+        let moved = old.adopt_legacy_cloud();
+        assert_eq!((moved.cloud_base_url.as_str(), moved.cloud_model.as_str(), moved.cloud_api_key.as_str()), ("https://x.example/v1", "m", "k"));
+        // Cloud fields the user filled in are never overwritten.
+        let kept = Settings { cloud_model: "mine".into(), api_key: "k".into(), ..Settings::default() }.adopt_legacy_cloud();
+        assert_eq!(kept.cloud_model, "mine");
+        assert!(kept.cloud_base_url.is_empty());
+    }
 
     #[test]
     fn opencode_requests_carry_one_session_id_and_others_carry_none() {

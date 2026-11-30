@@ -19,6 +19,8 @@ pub enum Action {
     Summarize,
     Reason,
     Complete,
+    /// Selected text → a focused web search, answered with sources.
+    Search,
 }
 
 impl Action {
@@ -32,7 +34,14 @@ impl Action {
             Self::Summarize => "summarize",
             Self::Reason => "reason",
             Self::Complete => "complete",
+            Self::Search => "search",
         }
+    }
+
+    /// One-off actions on selected text. They follow the saved Local / Auto / Cloud choice, like
+    /// questions do: a tiny local model is not what anyone wants explaining an error.
+    pub fn on_selection(self) -> bool {
+        matches!(self, Self::Explain | Self::Translate | Self::Grammar | Self::Summarize | Self::Search)
     }
 
     /// Actions that are part of a conversation, rather than a one-off transform of supplied text.
@@ -181,6 +190,14 @@ pub fn route_saved(settings: &Settings) -> Result<Settings, String> {
     route(settings, action)
 }
 
+fn saved_route_is_cloud(settings: &Settings) -> bool {
+    match settings.route.as_str() {
+        "reason" => true,
+        "ask" => false,
+        _ => cloud_ready(settings),
+    }
+}
+
 /// A cloud model is configured well enough to route to: an endpoint, a model and a key.
 pub(crate) fn cloud_ready(settings: &Settings) -> bool {
     let cloud = settings.cloud();
@@ -213,8 +230,9 @@ fn answer(
 pub fn system_prompt(action: Action, grounding: &str) -> String {
     let instruction = match action {
         Action::Ask | Action::Auto => "Answer the user's question concisely.",
-        Action::Explain => "Explain the provided text or code in plain language.",
-        Action::Translate => "Translate the context into the language requested by the user; default to English.",
+        Action::Explain => "The user selected the attached text and pressed Explain. First, in a few words, say what it is (code, an error message, a term, a command, a passage in another language…). Then explain it so they understand it right away, in 2-4 short plain sentences: for code, what it does; for an error, the likely cause and the fix; for a term, what it means here; for a passage, the gist. No preamble, no repeating the text back.",
+        Action::Translate => "Translate the attached text into the language the request names. Detect the source language yourself. Reply with only the translation, keeping line breaks, lists and formatting, and nothing else. If the text is already in that language, reply with exactly: ALREADY",
+        Action::Search => "The user selected the attached text and pressed Search. Work out what they want to look up: a short phrase is the query as it is; for a longer passage, the subject in at most 10 words. Call web_search exactly once with that query. Then answer in 2-4 sentences from the results, followed by up to 3 sources as Markdown links. The very first line of your reply must be: Query: <the query you searched>",
         Action::Grammar => "Fix grammar while preserving meaning. Return only the corrected text.",
         Action::Summarize => "Summarize the provided context briefly, retaining key facts and errors.",
         Action::Reason => "Work through the user's reasoning or coding request carefully. State assumptions and provide a concrete answer.",
@@ -247,6 +265,7 @@ const MAIN_AGENT_GUIDANCE: &str = "\n\nYou are the user's companion agent. You h
 - If a tool fails, say what failed and answer from what you have. Do not invent tool results or claim an action happened.
 - Get context yourself instead of asking for it. When the user says \"this\", \"here\", \"that\" or refers to their screen, call look_at_pointer (what they point at) or screenshot; read_screen gives the words on screen. Plain questions need no tools at all.
 - To do things in apps, use computer: screenshot first, then a few steps naming targets by their visible text, then check the screenshot it returns. Keep going until the task is done; stop and say so if something blocks you. Never loop on a step that changes nothing.
+- Explain with a pen, not a panel: when the user asks how to do something on their screen, where something is, or what they're looking at, answer ON the screen — screenshot, then one draw call whose marks each carry a short `say` line in order (each mark appears as you say it), then reply with one short sentence.
 - To show or teach something on screen, draw on it: point, ring, highlight or spotlight what matters, arrows between things, a callout or sticky note with the explanation, a steps panel for a procedure, or a flow diagram. Place marks with find (visible text) when you can.
 - To explain visually, open a card with show_card: a checklist the user can tick, a mind map, a chart, a quiz, a table, a note, or a simple 3D model. To hand off long background work, use send_agent.
 - Tasks: for \"add a task\", \"what's next?\" or \"I'm done with this step\" use add_task, list_tasks and task_step. Keep steps small and kind; never nag about unfinished ones.
@@ -337,7 +356,12 @@ pub fn answer_with_mode(
     } else {
         brain::resolve(&settings.second_brain)?
     };
-    let mut routed = route(settings, action)?;
+    // Selection actions follow the saved routing choice (an attached image stays local).
+    let mut routed = if action.on_selection() && image.is_none() && saved_route_is_cloud(settings) {
+        route(settings, Action::Reason)?
+    } else {
+        route(settings, action)?
+    };
     let mut system = system_prompt(action, grounding);
     if mode == RequestMode::MainAgent {
         system.push_str(MAIN_AGENT_GUIDANCE);
@@ -650,6 +674,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the saved settings.json, its cloud model and the web; run with --ignored"]
+    fn live_search_distills_a_long_selection_and_answers_with_sources() {
+        let path = std::env::var("NOVA_SETTINGS").unwrap_or_else(|_| {
+            format!("{}\\com.novacode.novastars\\settings.json", std::env::var("APPDATA").unwrap_or_default())
+        });
+        let saved: Settings = serde_json::from_str(&std::fs::read_to_string(path).expect("settings.json")).unwrap();
+        let settings = Settings { backup_local: false, route: "reason".into(), ..saved };
+        // Far past any search box's limit: the old path refused it, the trimmed one searched its
+        // first sentence. Search should look up what the passage is about.
+        let passage = "Tauri is a framework for building tiny, fast binaries for all major desktop platforms. \
+Developers can integrate any front-end framework that compiles to HTML, JS and CSS for building their user \
+interface. The backend of the application is a rust-sourced binary with an API that the front-end can interact \
+with. It uses the system webview instead of bundling Chromium, which keeps installers small. ".repeat(3);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let on_tool = |name: &str, summary: &str| calls.borrow_mut().push(format!("{name}: {summary}"));
+        let reply = answer_with_mode(
+            RequestMode::MainAgent, &settings, Action::Search, "", &passage, "", None, &[], Some(&|_| {}),
+            &agent::Hooks { app: None, on_tool: Some(&on_tool), confirm: None, background: false },
+        )
+        .expect("search should answer");
+        println!("tools: {:?}\n---\n{}", calls.borrow(), reply.text);
+        assert!(calls.borrow().iter().any(|call| call.starts_with("web_search")), "it searched");
+        let first = reply.text.lines().next().unwrap_or_default();
+        assert!(first.starts_with("Query:") && first.len() < 120, "a short distilled query line: {first:?}");
+        assert!(reply.text.contains("http"), "it cites a source");
+    }
+
+    #[test]
     #[ignore = "uses the saved settings.json and calls its cloud model; run with --ignored"]
     fn live_cloud_agent_accepts_the_full_tool_list_and_calls_a_screen_tool() {
         // The user's own config: the whole tool list must be accepted by their gateway, and the
@@ -947,10 +999,12 @@ mod tests {
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).unwrap();
             }
         });
+        // Routing on Local: Explain follows the saved choice now, and this half tests Ollama's wire format.
         let settings = Settings {
             local_base_url: address.clone(),
             base_url: address,
             api_key: "test-key".into(),
+            route: "ask".into(),
             ..Settings::default()
         };
         let local = answer(

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Icon, Check, Scissors, Sparkles, Timer, Bell, Plus, X, Trash2, SkipForward, Undo2, ChevronDown, ChevronUp, ListChecks } from "./icons";
+import { Icon, Check, Scissors, Sparkles, Timer, Bell, Plus, X, Trash2, SkipForward, Undo2, ChevronDown, ChevronUp, ListChecks, Users } from "./icons";
 
 export type TaskStep = { id: number; text: string; done: boolean };
 export type Task = { id: number; goal: string; steps: TaskStep[]; cursor: number; note: string | null; history: number[] };
@@ -26,7 +26,7 @@ export function useTaskBoard(initial: Board) {
   return [board, setBoard] as const;
 }
 
-export function TasksPanel({ board, setBoard, busy, setBusy, onError, onHelp }: {
+export function TasksPanel({ board, setBoard, busy, setBusy, onError, onHelp, sittingWith = null, onSit = () => {} }: {
   board: Board;
   setBoard: (board: Board) => void;
   busy: boolean;
@@ -34,6 +34,9 @@ export function TasksPanel({ board, setBoard, busy, setBusy, onError, onHelp }: 
   onError: (message: string | null) => void;
   /** Sends a request to the companion (and shows it): "help me with this step". */
   onHelp: (prompt: string) => void;
+  /** Body doubling: the task Nova is sitting with you on, and how to start or stop that. */
+  sittingWith?: number | null;
+  onSit?: (taskId: number | null) => void;
 }) {
   const task = activeTask(board);
   const step = currentStep(task);
@@ -129,6 +132,10 @@ export function TasksPanel({ board, setBoard, busy, setBusy, onError, onHelp }: 
             title="Park it at the end and show the next one"><Icon icon={SkipForward} />Not now</button>
         </div>
         <div className="row task-extras">
+          <button className={`ghost${sittingWith === task.id ? " on" : ""}`} aria-pressed={sittingWith === task.id} disabled={busy}
+            title="Nova keeps you company: a focus block and a quiet check-in every 10 minutes"
+            onClick={() => onSit(sittingWith === task.id ? null : task.id)}>
+            <Icon icon={Users} />{sittingWith === task.id ? "Stop sitting" : "Sit with me"}</button>
           <button className="ghost" disabled={busy} onClick={() => onHelp(
             `I'm working on "${task.goal}". The step I'm on is: "${step.text}". Help me do it: explain briefly how, and if it's something you can do on my computer, offer to do it.`)}>
             <Icon icon={Sparkles} />Help me</button>

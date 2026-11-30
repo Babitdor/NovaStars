@@ -1409,11 +1409,10 @@ fn still_selected(expected: &str, live: Option<&str>) -> bool {
 
 #[tauri::command]
 pub fn search_text(text: String) -> Result<(), String> {
-    let text = text.trim();
-    if text.is_empty() || text.len() > 4096 {
-        return Err("Select some text to search for.".into());
-    }
-    let url: Vec<u16> = format!("https://duckduckgo.com/?q={}", encode_query(text))
+    // Long highlighted text is prepared into a bounded query instead of refused: the smart
+    // normalizer keeps the leading sentence(s) that fit, so the user never has to shorten by hand.
+    let query = crate::web::normalize_query(&text).map_err(|_| "Select some text to search for.".to_string())?;
+    let url: Vec<u16> = format!("https://duckduckgo.com/?q={}", encode_query(&query))
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();

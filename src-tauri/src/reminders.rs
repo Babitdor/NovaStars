@@ -74,6 +74,9 @@ pub struct Store {
     pub brief_day: String,
     /// Ids that were removed or fired as one-offs, so sync removes them on the other PC too.
     pub removed: Vec<String>,
+    /// The days the morning card and the evening card were shown (see day.rs).
+    pub morning_card_day: String,
+    pub evening_card_day: String,
 }
 
 impl Store {
