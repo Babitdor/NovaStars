@@ -33,7 +33,7 @@ pub(crate) fn screenshot(app: &AppHandle) -> Result<Outcome, String> {
     let region = crate::screen::monitor_under_cursor()?;
     let frame = crate::screen::Frame::capture(region, 1440)?;
     let image = frame.image()?;
-    crate::screen::remember_shot(app, region);
+    crate::screen::remember_shot(app, frame);
     let (front, title) = crate::desktop::foreground();
     let words = crate::computer::text_map(region);
     Ok(Outcome {

@@ -38,6 +38,7 @@ kokoro-en  = { version = "=0.1.4", default-features = false }
 # so both models share one environment (`vendor/nova-onnx-env`). No published canary-rs release
 # compiles against rc.15 without the fork in `vendor/canary-rs`.
 canary-rs  = { version = "=0.3.0", default-features = false, features = ["cpu", "ort-defaults"] }
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 [patch.crates-io]
 kokoro-en = { path = "vendor/kokoro-en" }

@@ -348,6 +348,11 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
         {agents.map((run) => <li key={run.id}>
           <Icon icon={Activity} /><span className="reminder-text">{run.title}</span>
           <span className={`note agent-${run.state}`}>{run.state === "running" ? "working…" : run.state}</span>
+          {(run.state === "running" || run.state === "paused") && <>
+            <button className="secondary" onClick={() => void invoke("control_agent", { id: run.id, action: run.state === "running" ? "pause" : "resume" }).then(refresh, fail)}>
+              {run.state === "running" ? "Pause" : "Resume"}</button>
+            <button className="secondary" onClick={() => void invoke("control_agent", { id: run.id, action: "stop" }).then(refresh, fail)}>Stop</button>
+          </>}
         </li>)}
       </ul>
       <form className="reminder-form" onSubmit={(e) => {
@@ -471,10 +476,16 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
           value={c.args.join("\n")} onChange={(e) => setConnection(index, { args: e.target.value.split("\n") })} />
         <input className="task-input" aria-label={`Connection ${index + 1} URL`} placeholder="…or an http(s) URL" value={c.url}
           onChange={(e) => setConnection(index, { url: e.target.value })} />
-        <textarea className="task-input" rows={2} aria-label={`Connection ${index + 1} environment`} placeholder="KEY=value per line (tokens the server needs)"
+        <textarea className="task-input" rows={2} aria-label={`Connection ${index + 1} environment`} placeholder="KEY=value per line; use KEY=${VAR} to read a secret from the environment"
           value={c.env.join("\n")} onChange={(e) => setConnection(index, { env: e.target.value.split("\n") })} />
         <div className="row">
           <button className="secondary" onClick={() => testConnection(index)}><Icon icon={Plug} />Test</button>
+          {c.url && !c.command && <button className="secondary" onClick={() => {
+            setConnectionNotes((notes) => ({ ...notes, [index]: "Finish signing in in your browser…" }));
+            void invoke("sign_in_connection", { connection: c }).then(
+              () => testConnection(index),
+              (error) => setConnectionNotes((notes) => ({ ...notes, [index]: String(error) })));
+          }}>Sign in</button>}
           <button className="ghost" onClick={() => set("connections", settings.connections.filter((_, i) => i !== index))}><Icon icon={Trash2} />Remove</button>
           {connectionNotes[index] && <span className="note">{connectionNotes[index]}</span>}
         </div>

@@ -16,6 +16,14 @@ extern "C" {}
 
 mod agent;
 mod agents;
+mod audit;
+#[cfg(windows)]
+mod browser;
+mod compaction;
+mod mcp_oauth;
+mod orchestrator;
+#[cfg(windows)]
+mod terminal;
 mod brain;
 mod cards;
 mod companion;
@@ -1384,6 +1392,11 @@ fn list_agents() -> Vec<agents::Run> {
 }
 
 #[tauri::command]
+fn control_agent(app: AppHandle, id: String, action: String) -> Result<(), String> {
+    agents::control(&app, &id, &action)
+}
+
+#[tauri::command]
 fn send_agent(app: AppHandle, title: String, task: String) -> Result<String, String> {
     agents::spawn(&app, &title, &task, "")
 }
@@ -1392,6 +1405,24 @@ fn send_agent(app: AppHandle, title: String, task: String) -> Result<String, Str
 #[tauri::command]
 async fn test_connection(connection: mcp::Connection) -> Result<Vec<mcp::Tool>, String> {
     tauri::async_runtime::spawn_blocking(move || mcp::test(&connection)).await.map_err(|e| e.to_string())?
+}
+
+/// Browser sign-in for a remote server; the token is kept beside settings, not in them.
+#[tauri::command]
+async fn sign_in_connection(app: AppHandle, connection: mcp::Connection) -> Result<(), String> {
+    mcp_oauth::set_dir(data_dir(&app)?);
+    tauri::async_runtime::spawn_blocking(move || {
+        if connection.url.trim().is_empty() {
+            return Err("Sign-in is for servers with an http(s) URL.".to_string());
+        }
+        #[cfg(windows)]
+        let open = |url: &str| desktop::open_url(url);
+        #[cfg(not(windows))]
+        let open = |_: &str| Err::<(), String>("Sign-in needs Windows.".into());
+        mcp_oauth::authorize(&connection.name, connection.url.trim(), &open)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Adds or replaces one connection in settings.json. Reads the file as saved (not with the
@@ -1560,6 +1591,7 @@ pub fn run() {
             #[cfg(windows)]
             save_card_image,
             list_agents,
+            control_agent,
             #[cfg(windows)]
             teach_start,
             #[cfg(windows)]
@@ -1570,6 +1602,7 @@ pub fn run() {
             receipt_undo,
             send_agent,
             test_connection,
+            sign_in_connection,
             run_sync,
             is_speaking,
             install_skill_link,
@@ -1616,6 +1649,9 @@ pub fn run() {
             desktop::watch_download
         ])
         .setup(|app| {
+            if let Ok(dir) = app.path().app_data_dir() {
+                mcp_oauth::set_dir(dir);
+            }
             #[cfg(windows)]
             for window in app.webview_windows().values() {
                 screen::exclude(window);

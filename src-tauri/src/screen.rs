@@ -223,7 +223,9 @@ pub struct CaptureState {
     sequence: u64,
     /// The region the agent's last `screenshot` call captured: pixel marks on `draw` resolve
     /// against it, exactly like the reference design's screenshot→draw pairing.
-    last_shot: Option<(RECT, Instant)>,
+    /// Its pixels are kept too, so an action aimed by position can check the screen still looks
+    /// the way the model saw it.
+    last_shot: Option<(Frame, Instant)>,
 }
 pub type ScreenState = Mutex<CaptureState>;
 
@@ -256,10 +258,53 @@ unsafe extern "system" fn monitor_enum_proc(
 
 /// Remembers where the agent's screenshot came from, so `draw` marks resolve the way the model
 /// saw the screen. Five minutes old means the picture is gone; the model re-shoots.
-pub(crate) fn remember_shot(app: &AppHandle, region: RECT) {
+pub(crate) fn remember_shot(app: &AppHandle, frame: Frame) {
     if let Ok(mut state) = app.state::<ScreenState>().lock() {
-        state.last_shot = Some((region, Instant::now()));
+        state.last_shot = Some((frame, Instant::now()));
     }
+}
+
+/// Whether the screen around `point` changed since the agent's last screenshot, so an action
+/// aimed by position at what the model saw would land on something else. `None` when there is no
+/// screenshot to compare with.
+pub(crate) fn changed_since_shot(app: &AppHandle, point: POINT) -> Option<bool> {
+    let region = last_shot_region(app)?;
+    let state = app.state::<ScreenState>();
+    let edge = state.lock().ok()?.last_shot.as_ref().map(|(frame, _)| frame.width.max(frame.height))?;
+    // Capture without holding the lock; the same long edge gives the same size, so pixels compare.
+    let now = Frame::capture(region, edge).ok()?;
+    let state = state.lock().ok()?;
+    let (then, _) = state.last_shot.as_ref()?;
+    if then.region != now.region || then.width != now.width || then.height != now.height {
+        return Some(true);
+    }
+    let x = i64::from(point.x - region.left) * i64::from(then.width) / i64::from((region.right - region.left).max(1));
+    let y = i64::from(point.y - region.top) * i64::from(then.height) / i64::from((region.bottom - region.top).max(1));
+    Some(patch_changed(&then.pixels, &now.pixels, then.width, then.height, x as i32, y as i32))
+}
+
+/// Compares the square of BGRA pixels around (x, y) in two same-size frames. A pixel counts as
+/// changed when its brightness moved by more than a little (cursor-free captures, so noise is
+/// small); the patch counts as changed when a fifth of it did.
+// ponytail: fixed patch and thresholds; tune here if hover highlights cause false "stale" refusals.
+pub(crate) fn patch_changed(a: &[u8], b: &[u8], width: i32, height: i32, x: i32, y: i32) -> bool {
+    const RADIUS: i32 = 24;
+    const PIXEL_DELTA: i32 = 32;
+    let luma = |px: &[u8], i: usize| i32::from(px[i]) + i32::from(px[i + 1]) + i32::from(px[i + 2]);
+    let (mut seen, mut changed) = (0u32, 0u32);
+    for row in (y - RADIUS).max(0)..(y + RADIUS).min(height) {
+        for col in (x - RADIUS).max(0)..(x + RADIUS).min(width) {
+            let i = ((row * width + col) * 4) as usize;
+            if i + 2 >= a.len() || i + 2 >= b.len() {
+                continue;
+            }
+            seen += 1;
+            if (luma(a, i) - luma(b, i)).abs() > PIXEL_DELTA * 3 {
+                changed += 1;
+            }
+        }
+    }
+    seen == 0 || changed * 5 > seen
 }
 
 pub(crate) fn last_shot_region(app: &AppHandle) -> Option<RECT> {
@@ -269,7 +314,7 @@ pub(crate) fn last_shot_region(app: &AppHandle) -> Option<RECT> {
         .last_shot
         .as_ref()
         .filter(|(_, at)| at.elapsed() < Duration::from_secs(300))
-        .map(|(region, _)| *region)
+        .map(|(frame, _)| frame.region)
 }
 
 pub(crate) fn monitor_under_cursor() -> Result<RECT, String> {
@@ -1088,6 +1133,29 @@ fn perform_mouse_checked(app: &AppHandle, id: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_patch_counts_as_changed_only_when_enough_of_it_moved() {
+        let (w, h) = (100, 100);
+        let before = vec![40u8; (w * h * 4) as usize];
+        let mut after = before.clone();
+        // Light noise everywhere is not a change.
+        after.iter_mut().for_each(|b| *b += 10);
+        assert!(!patch_changed(&before, &after, w, h, 50, 50));
+        // A new bright window over the target is.
+        for row in 30..70 {
+            for col in 30..70 {
+                let i = ((row * w + col) * 4) as usize;
+                after[i..i + 3].fill(220);
+            }
+        }
+        assert!(patch_changed(&before, &after, w, h, 50, 50));
+        // The same change far from the target doesn't matter.
+        assert!(!patch_changed(&before, &after, w, h, 5, 95));
+        // A point off the frame has nothing to compare: treat it as changed.
+        assert!(patch_changed(&before, &after, w, h, 500, 500));
+    }
+
     #[test]
     #[ignore = "uses an installed Windows OCR language and an optional local PaddleOCR service"]
     fn benchmark_ocr_snip() {
