@@ -348,8 +348,9 @@ export function SettingsPanel({ settings, setSettings, onSave, onRetour, refresh
         {agents.map((run) => <li key={run.id}>
           <Icon icon={Activity} /><span className="reminder-text">{run.title}</span>
           <span className={`note agent-${run.state}`}>{run.state === "running" ? "working…" : run.state}</span>
-          {(run.state === "running" || run.state === "paused") && <>
-            <button className="secondary" onClick={() => void invoke("control_agent", { id: run.id, action: run.state === "running" ? "pause" : "resume" }).then(refresh, fail)}>
+          {(run.state === "running" || run.state === "paused" || run.state === "interrupted") && <>
+            <button className="secondary" onClick={() => void invoke("control_agent", { id: run.id, action: run.state === "running" ? "pause" : "resume" }).then(refresh, fail)}
+              title={run.state === "interrupted" ? "Nova closed while this agent was working. Resume continues from its saved progress." : undefined}>
               {run.state === "running" ? "Pause" : "Resume"}</button>
             <button className="secondary" onClick={() => void invoke("control_agent", { id: run.id, action: "stop" }).then(refresh, fail)}>Stop</button>
           </>}

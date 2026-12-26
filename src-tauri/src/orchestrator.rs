@@ -26,8 +26,13 @@ A simple task is one stage with one step.";
 
 const ASSESSOR: &str = "You check finished work. Given a task and the result of each step, list every requirement \
 of the task and whether the results support it: satisfied (the results show it), unmet (the results show it was not \
-done) or unknown (the results don't show either way). Reply with JSON only: {\"requirements\":[{\"requirement\":\"...\",\
-\"status\":\"satisfied|unmet|unknown\",\"evidence\":\"which result shows it, or what is missing\"}]}.";
+done) or unknown (the results don't show either way). For each one, cite in steps the numbers of the results \
+([1], [2], ...) that show it; a satisfied requirement must cite at least one result that did not fail. Reply with JSON \
+only: {\"requirements\":[{\"requirement\":\"...\",\"status\":\"satisfied|unmet|unknown\",\"steps\":[1],\
+\"evidence\":\"what those results show, or what is missing\"}]}.";
+
+/// How many times the assessor is asked to fix its citations before uncited claims count as unknown.
+const MAX_CITATION_FIXES: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -41,6 +46,35 @@ pub struct Requirement {
     pub requirement: String,
     pub status: Status,
     pub evidence: String,
+    /// The results (1-based, as the assessor saw them) cited for this requirement.
+    pub steps: Vec<usize>,
+}
+
+/// What a run has finished, and the steps that were running when it last saved. Saved after every
+/// stage, so a run cut off by a restart can continue from here instead of starting over.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Progress {
+    pub done: Vec<(String, String)>,
+    pub cut_off: Vec<String>,
+}
+
+fn failed(out: &str) -> bool {
+    out.starts_with("(this step failed")
+}
+
+/// NOCA's evidence check: every satisfied requirement must cite a result that exists and didn't
+/// fail. The model proposes the assessment; this decides whether its citations hold.
+pub fn citation_errors(verdict: &Verdict, done: &[(String, String)]) -> Vec<String> {
+    verdict
+        .0
+        .iter()
+        .filter(|r| r.status == Status::Satisfied)
+        .filter_map(|r| {
+            let valid = r.steps.iter().any(|&n| n >= 1 && done.get(n - 1).is_some_and(|(_, out)| !failed(out)));
+            (!valid).then(|| format!("\"{}\" is marked satisfied but cites no result that exists and succeeded (cited: {:?})", r.requirement, r.steps))
+        })
+        .collect()
 }
 
 /// The assessor's typed result. The task is done only when every requirement is satisfied:
@@ -132,7 +166,8 @@ pub fn parse_verdict(raw: &str) -> Result<Verdict, String> {
                 // Anything else is not evidence of success.
                 _ => Status::Unknown,
             };
-            Requirement { requirement: text(item, "requirement"), status, evidence: text(item, "evidence") }
+            let steps = item.get("steps").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(|n| n as usize).collect();
+            Requirement { requirement: text(item, "requirement"), status, evidence: text(item, "evidence"), steps }
         })
         .filter(|r| !r.requirement.is_empty())
         .collect();
@@ -157,19 +192,65 @@ fn results_block(done: &[(String, String)]) -> String {
 /// Runs one step: (text, global index, total steps, results so far).
 pub type StepFn<'a> = &'a (dyn Fn(&str, usize, usize, &[(String, String)]) -> Result<String, String> + Sync);
 
+/// The task as the planner sees it when a run continues after a restart.
+pub fn resume_prompt(task: &str, resume: &Progress) -> String {
+    if resume.done.is_empty() && resume.cut_off.is_empty() {
+        return task.to_string();
+    }
+    let mut prompt = task.to_string();
+    if !resume.done.is_empty() {
+        prompt.push_str(&format!("\n\nAlready done:\n{}", results_block(&resume.done)));
+    }
+    if !resume.cut_off.is_empty() {
+        prompt.push_str(&format!(
+            "\n\nCut off by a restart, so it is not known whether these took effect; check before redoing any of them:\n- {}",
+            resume.cut_off.join("\n- ")
+        ));
+    }
+    prompt
+}
+
+/// Asks the assessor, then holds its citations to the results; wrong citations go back to it up
+/// to `MAX_CITATION_FIXES` times, after which an uncited "satisfied" counts as unknown.
+fn assess_checked(assess: &dyn Fn(&[(String, String)], &str) -> Result<Verdict, String>, done: &[(String, String)], trace: &Trace) -> Result<Verdict, String> {
+    let mut verdict = assess(done, "")?;
+    for _ in 0..MAX_CITATION_FIXES {
+        let errors = citation_errors(&verdict, done);
+        if errors.is_empty() {
+            return Ok(verdict);
+        }
+        trace.event("citations", json!({ "errors": errors }));
+        let note = format!("Your last assessment's citations were wrong:\n- {}\nFix the steps you cite, or change the status.", errors.join("\n- "));
+        verdict = assess(done, &note)?;
+    }
+    for r in &mut verdict.0 {
+        let valid = r.steps.iter().any(|&n| n >= 1 && done.get(n - 1).is_some_and(|(_, out)| !failed(out)));
+        if r.status == Status::Satisfied && !valid {
+            r.status = Status::Unknown;
+            r.evidence = "no successful result was cited for it".into();
+        }
+    }
+    Ok(verdict)
+}
+
 /// The orchestration, with the model calls passed in so the control flow is testable on its own.
-/// `enter` runs first on every worker thread of a parallel stage.
+/// `enter` runs first on every worker thread of a parallel stage. `resume` is saved progress to
+/// continue from (empty for a new run), and `save` is called before and after every stage.
+#[allow(clippy::too_many_arguments)]
 pub fn drive(
     task: &str,
+    resume: Progress,
     plan: &dyn Fn(&str) -> Result<Stages, String>,
     step: StepFn<'_>,
     enter: &(dyn Fn() + Sync),
-    assess: &dyn Fn(&[(String, String)]) -> Result<Verdict, String>,
+    assess: &dyn Fn(&[(String, String)], &str) -> Result<Verdict, String>,
+    save: &dyn Fn(&Progress),
     trace: &Trace,
 ) -> Result<String, String> {
     // A planner that fails or returns junk must not lose the task: run it as one step.
-    let mut stages = plan(task).unwrap_or_else(|_| vec![vec![task.to_string()]]);
-    let mut done: Vec<(String, String)> = Vec::new();
+    let first = resume_prompt(task, &resume);
+    let mut stages = plan(&first).unwrap_or_else(|_| vec![vec![first.clone()]]);
+    let mut done: Vec<(String, String)> = resume.done;
     let mut replans = 0;
     loop {
         trace.event("plan", json!({ "stages": stages }));
@@ -179,6 +260,7 @@ pub fn drive(
         let mut failed: Vec<Requirement> = Vec::new();
         let total = done.len() + stages.iter().map(Vec::len).sum::<usize>();
         for stage in &stages {
+            save(&Progress { done: done.clone(), cut_off: stage.clone() });
             let base = done.len();
             let outs: Vec<Result<String, String>> = if let [only] = stage.as_slice() {
                 vec![step(only, base, total, &done)]
@@ -204,16 +286,17 @@ pub fn drive(
                 let out = match out {
                     Err(error) if error.starts_with("Stopped") => return Err(error),
                     Err(error) => {
-                        failed.push(Requirement { requirement: format!("step \"{text}\" succeeds"), status: Status::Unmet, evidence: error.clone() });
+                        failed.push(Requirement { requirement: format!("step \"{text}\" succeeds"), status: Status::Unmet, evidence: error.clone(), steps: Vec::new() });
                         format!("(this step failed: {error})")
                     }
                     Ok(out) => out,
                 };
                 done.push((text.clone(), out));
             }
+            save(&Progress { done: done.clone(), cut_off: Vec::new() });
         }
         let last = done.last().map(|(_, out)| out.clone()).unwrap_or_default();
-        let verdict = match assess(&done) {
+        let verdict = match assess_checked(assess, &done, trace) {
             Ok(mut verdict) => {
                 verdict.0.extend(failed);
                 verdict
@@ -226,7 +309,7 @@ pub fn drive(
         let requirements: Vec<Value> = verdict
             .0
             .iter()
-            .map(|r| json!({ "requirement": r.requirement, "status": format!("{:?}", r.status).to_lowercase(), "evidence": r.evidence }))
+            .map(|r| json!({ "requirement": r.requirement, "status": format!("{:?}", r.status).to_lowercase(), "evidence": r.evidence, "steps": r.steps }))
             .collect();
         trace.event("assess", json!({ "met": verdict.met(), "requirements": requirements }));
         if verdict.met() {
@@ -269,21 +352,26 @@ fn step_with(
 }
 
 /// Runs a task end to end. `framing` leads every step's prompt (role, "nobody is watching").
+/// `resume` continues saved progress; `save` keeps it current for the next restart.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     settings: &Settings,
     action: Action,
     framing: &str,
     task: &str,
+    resume: Progress,
     app: &tauri::AppHandle,
     on_tool: &(dyn Fn(&str, &str) + Sync),
     confirm: &(dyn Fn(&str, &str) -> bool + Sync),
+    save: &dyn Fn(&Progress),
 ) -> Result<String, String> {
     // A small local model plans badly (it lists tools as steps), so it just does the task.
     if !matches!(action, Action::Reason) {
         let trace = Trace::start(Some(app), &format!("single step: {task}"));
-        let step = |text: &str| step_with(settings, action, framing, task, text, 0, 1, &[], app, on_tool, confirm);
-        trace.event("plan", json!({ "stages": [[task]] }));
-        return step(task);
+        let whole = resume_prompt(task, &resume);
+        trace.event("plan", json!({ "stages": [[whole]] }));
+        save(&Progress { done: resume.done.clone(), cut_off: vec![whole.clone()] });
+        return step_with(settings, action, framing, task, &whole, 0, 1, &resume.done, app, on_tool, confirm);
     }
     let routed = companion::route(settings, action)?;
     let ask = |system: &str, user: &str| -> Result<String, String> {
@@ -291,8 +379,9 @@ pub fn run(
         llm::extract_content(&raw)
     };
     let plan = |what: &str| parse_stages(&ask(PLANNER, &format!("Task: {what}"))?);
-    let assess = |done: &[(String, String)]| {
-        parse_verdict(&ask(ASSESSOR, &format!("Task: {task}\n\nResults:\n{}", results_block(done)))?)
+    let assess = |done: &[(String, String)], note: &str| {
+        let fix = if note.is_empty() { String::new() } else { format!("\n\n{note}") };
+        parse_verdict(&ask(ASSESSOR, &format!("Task: {task}\n\nResults:\n{}{fix}", results_block(done)))?)
     };
     let step = |text: &str, index: usize, total: usize, done: &[(String, String)]| {
         step_with(settings, action, framing, task, text, index, total, done, app, on_tool, confirm)
@@ -310,7 +399,7 @@ pub fn run(
         crate::agent::restrict();
     };
     let trace = Trace::start(Some(app), &format!("orchestrate: {task}"));
-    drive(task, &plan, &step, &enter, &assess, &trace)
+    drive(task, resume, &plan, &step, &enter, &assess, save, &trace)
 }
 
 #[cfg(test)]
@@ -320,11 +409,11 @@ mod tests {
 
     fn met(m: bool, missing: &str) -> Result<Verdict, String> {
         let (status, requirement) = if m { (Status::Satisfied, "done") } else { (Status::Unmet, missing) };
-        Ok(Verdict(vec![Requirement { requirement: requirement.into(), status, evidence: String::new() }]))
+        Ok(Verdict(vec![Requirement { requirement: requirement.into(), status, evidence: String::new(), steps: vec![1] }]))
     }
 
     fn no_trace() -> Trace {
-        Trace::in_dir(&std::env::temp_dir().join("nova-orch-none"), "t")
+        Trace::in_dir(&std::env::temp_dir().join("nova-orch-none"), "t", Vec::new())
     }
 
     #[test]
@@ -370,7 +459,7 @@ mod tests {
             Ok(format!("{text}#{index}/{total}/{}", done.len()))
         };
         let enter = || *entered.lock().unwrap() += 1;
-        let out = drive("task", &plan, &step, &enter, &|_| met(false, "price"), &trace).unwrap();
+        let out = drive("task", Progress::default(), &plan, &step, &enter, &|_, _| met(false, "price"), &|_| {}, &trace).unwrap();
         let threads = threads.lock().unwrap();
         assert_ne!(threads[0].1, threads[1].1, "a and b are parallel");
         assert_eq!(*entered.lock().unwrap(), 2, "only the parallel stage uses workers");
@@ -404,12 +493,12 @@ mod tests {
             log.lock().unwrap().push(format!("step {} on {:?} took {:?}", index + 1, std::thread::current().id(), started.elapsed()));
             out
         };
-        let assess = |done: &[(String, String)]| {
+        let assess = |done: &[(String, String)], _: &str| {
             let raw = ask(ASSESSOR, &format!("Task: {task}\n\nResults:\n{}", results_block(done)))?;
             println!("ASSESSOR SAID: {raw}");
             parse_verdict(&raw)
         };
-        let out = drive(task, &plan, &step, &|| crate::agent::restrict(), &assess, &no_trace()).unwrap();
+        let out = drive(task, Progress::default(), &plan, &step, &|| crate::agent::restrict(), &assess, &|_| {}, &no_trace()).unwrap();
         println!("--- timings ---\n{}\n--- final ---\n{out}", log.lock().unwrap().join("\n"));
         assert!(!out.trim().is_empty());
     }
@@ -419,22 +508,84 @@ mod tests {
         let trace = no_trace();
         let broken = |_: &str| -> Result<Stages, String> { Err("junk".into()) };
         let ok = |text: &str, _: usize, _: usize, _: &[(String, String)]| Ok(text.to_string());
-        assert_eq!(drive("whole task", &broken, &ok, &|| {}, &|_| met(true, ""), &trace).unwrap(), "whole task\n\n**Checked:**\n- [x] done");
+        assert_eq!(drive("whole task", Progress::default(), &broken, &ok, &|| {}, &|_, _| met(true, ""), &|_| {}, &trace).unwrap(), "whole task\n\n**Checked:**\n- [x] done");
         let two = |_: &str| -> Result<Stages, String> { Ok(vec![vec!["a".into(), "b".into()]]) };
         let stopping = |text: &str, _: usize, _: usize, _: &[(String, String)]| if text == "b" { Err("Stopped by you.".to_string()) } else { Ok("fine".to_string()) };
-        assert_eq!(drive("t", &two, &stopping, &|| {}, &|_| met(true, ""), &trace).unwrap_err(), "Stopped by you.");
+        assert_eq!(drive("t", Progress::default(), &two, &stopping, &|| {}, &|_, _| met(true, ""), &|_| {}, &trace).unwrap_err(), "Stopped by you.");
         // Any other failure is a result, not the end: the other branch's work survives.
         let failing = |text: &str, _: usize, _: usize, _: &[(String, String)]| if text == "b" { Err("ran out of rounds".to_string()) } else { Ok("fine".to_string()) };
         let seen = Mutex::new(String::new());
-        let assess = |done: &[(String, String)]| { *seen.lock().unwrap() = results_block(done); met(true, "") };
-        let out = drive("t", &two, &failing, &|| {}, &assess, &trace).unwrap();
+        let assess = |done: &[(String, String)], _: &str| { *seen.lock().unwrap() = results_block(done); met(true, "") };
+        let out = drive("t", Progress::default(), &two, &failing, &|| {}, &assess, &|_| {}, &trace).unwrap();
         let seen = seen.lock().unwrap();
         assert!(seen.contains("fine") && seen.contains("(this step failed: ran out of rounds)"), "{seen}");
         // A satisfied assessor doesn't make up for a failed step: the run reports it unfinished.
         assert!(out.contains("Not fully done:**") && out.contains("- [ ] unmet: step \"b\" succeeds"), "{out}");
         // A replan whose steps all succeed clears the earlier failure.
         let fixed = |what: &str| -> Result<Stages, String> { Ok(if what.contains("Still missing") { vec![vec!["c".into()]] } else { vec![vec!["a".into(), "b".into()]] }) };
-        let out = drive("t", &fixed, &failing, &|| {}, &|_| met(true, ""), &trace).unwrap();
+        let out = drive("t", Progress::default(), &fixed, &failing, &|| {}, &|_, _| met(true, ""), &|_| {}, &trace).unwrap();
         assert!(out.contains("**Checked:**") && !out.contains("unmet"), "{out}");
+    }
+
+    #[test]
+    fn citations_must_name_a_successful_result_or_the_claim_counts_as_unknown() {
+        let done = vec![("a".to_string(), "found it".to_string()), ("b".to_string(), "(this step failed: timeout)".to_string())];
+        let claim = |steps: Vec<usize>| Verdict(vec![Requirement { requirement: "x".into(), status: Status::Satisfied, evidence: String::new(), steps }]);
+        assert!(citation_errors(&claim(vec![1]), &done).is_empty());
+        for bad in [vec![], vec![2], vec![0], vec![9]] {
+            assert_eq!(citation_errors(&claim(bad.clone()), &done).len(), 1, "{bad:?}");
+        }
+        // Unmet and unknown claims need no citation.
+        let unmet = Verdict(vec![Requirement { requirement: "y".into(), status: Status::Unmet, evidence: String::new(), steps: vec![] }]);
+        assert!(citation_errors(&unmet, &done).is_empty());
+        // The assessor gets the errors back and can fix them...
+        let notes = Mutex::new(Vec::new());
+        let fixes = |_: &[(String, String)], note: &str| {
+            notes.lock().unwrap().push(note.to_string());
+            Ok(claim(if note.is_empty() { vec![2] } else { vec![1] }))
+        };
+        assert!(assess_checked(&fixes, &done, &no_trace()).unwrap().met());
+        assert!(notes.lock().unwrap()[1].contains("cites no result"), "{:?}", notes.lock().unwrap());
+        // ...but a claim it never backs up is downgraded after the allowed fixes.
+        let calls = Mutex::new(0);
+        let stubborn = |_: &[(String, String)], _: &str| {
+            *calls.lock().unwrap() += 1;
+            Ok(claim(vec![2]))
+        };
+        let verdict = assess_checked(&stubborn, &done, &no_trace()).unwrap();
+        assert_eq!(*calls.lock().unwrap(), 1 + MAX_CITATION_FIXES);
+        assert_eq!(verdict.0[0].status, Status::Unknown);
+    }
+
+    #[test]
+    fn progress_is_saved_around_every_stage_and_a_resume_continues_from_it() {
+        let trace = no_trace();
+        let saves = Mutex::new(Vec::<Progress>::new());
+        let save = |p: &Progress| saves.lock().unwrap().push(p.clone());
+        let plan = |_: &str| -> Result<Stages, String> { Ok(vec![vec!["a".into()], vec!["b".into()]]) };
+        let ok = |text: &str, _: usize, _: usize, _: &[(String, String)]| Ok(format!("{text} ok"));
+        drive("t", Progress::default(), &plan, &ok, &|| {}, &|_, _| met(true, ""), &save, &trace).unwrap();
+        let saves = saves.lock().unwrap();
+        assert_eq!(saves[0], Progress { done: vec![], cut_off: vec!["a".into()] }, "a is in flight");
+        assert_eq!(saves[1].done.len(), 1);
+        assert_eq!(saves[2].cut_off, ["b"]);
+        assert_eq!(saves.last().unwrap().done.len(), 2);
+        // Resuming: the planner hears what is done and what was cut off; finished work is kept.
+        let resume = Progress { done: vec![("a".into(), "a ok".into())], cut_off: vec!["b".into()] };
+        let asked = Mutex::new(String::new());
+        let replan = |what: &str| -> Result<Stages, String> {
+            *asked.lock().unwrap() = what.to_string();
+            Ok(vec![vec!["check b".into()]])
+        };
+        let seen = Mutex::new(0);
+        let step = |text: &str, index: usize, _: usize, done: &[(String, String)]| {
+            *seen.lock().unwrap() = done.len();
+            Ok(format!("{text}#{index}"))
+        };
+        let out = drive("t", resume, &replan, &step, &|| {}, &|_, _| met(true, ""), &|_| {}, &trace).unwrap();
+        let asked = asked.lock().unwrap();
+        assert!(asked.contains("Already done:\n[1] a\na ok") && asked.contains("Cut off by a restart") && asked.contains("- b"), "{asked}");
+        assert_eq!(*seen.lock().unwrap(), 1, "the resumed step sees the saved result");
+        assert!(out.starts_with("check b#1"), "{out}");
     }
 }

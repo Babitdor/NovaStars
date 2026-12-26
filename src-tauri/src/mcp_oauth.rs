@@ -218,6 +218,11 @@ pub fn authorize(name: &str, mcp_url: &str, open: &dyn Fn(&str) -> Result<(), St
 }
 
 /// A valid access token for `name`, refreshed if it expired; `None` when never signed in.
+/// Every saved access and refresh token, for the audit trace to remove word for word.
+pub(crate) fn secrets() -> Vec<String> {
+    load().into_values().flat_map(|grant| std::iter::once(grant.access).chain(grant.refresh)).collect()
+}
+
 pub fn bearer(name: &str) -> Option<String> {
     let key = crate::mcp::slug(name);
     let grant = load().remove(&key)?;

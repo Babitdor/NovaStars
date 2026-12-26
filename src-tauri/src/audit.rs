@@ -15,35 +15,39 @@ use tauri::{AppHandle, Manager};
 
 const KEEP: usize = 50;
 
-pub struct Trace(Option<PathBuf>);
+pub struct Trace {
+    path: Option<PathBuf>,
+    /// The user's actual saved keys and tokens, removed word for word from every event.
+    secrets: Vec<String>,
+}
 
 impl Trace {
     /// No app (tests, headless callers) means no trace.
     pub fn start(app: Option<&AppHandle>, request: &str) -> Self {
-        match app.and_then(|app| app.path().app_data_dir().ok()) {
-            Some(data) => Self::in_dir(&data.join("audit"), request),
-            None => Self(None),
+        match app.and_then(|app| app.path().app_data_dir().ok().map(|data| (app, data))) {
+            Some((app, data)) => Self::in_dir(&data.join("audit"), request, known_secrets(app)),
+            None => Self { path: None, secrets: Vec::new() },
         }
     }
 
-    pub fn in_dir(dir: &Path, request: &str) -> Self {
+    pub fn in_dir(dir: &Path, request: &str, secrets: Vec<String>) -> Self {
         if std::fs::create_dir_all(dir).is_err() {
-            return Self(None);
+            return Self { path: None, secrets };
         }
         prune(dir);
         let name = format!("{}.jsonl", chrono::Local::now().format("%Y%m%dT%H%M%S%3f"));
-        let trace = Self(Some(dir.join(name)));
+        let trace = Self { path: Some(dir.join(name)), secrets };
         trace.event("start", json!({ "request": request.chars().take(400).collect::<String>() }));
         trace
     }
 
     pub fn event(&self, kind: &str, data: Value) {
-        let Some(path) = &self.0 else { return };
+        let Some(path) = &self.path else { return };
         let mut line = json!({ "at": chrono::Local::now().to_rfc3339(), "kind": kind });
         if let (Some(line), Some(data)) = (line.as_object_mut(), data.as_object()) {
             line.extend(data.clone());
         }
-        scrub(&mut line);
+        scrub(&mut line, &self.secrets);
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{line}");
         }
@@ -52,14 +56,35 @@ impl Trace {
 
 const REDACTED: &str = "[redacted]";
 
+/// Every key and token Nova holds: model and voice keys, MCP server environment values, and MCP
+/// sign-in tokens. Short values are left out so ordinary words are never blanked.
+fn known_secrets(app: &AppHandle) -> Vec<String> {
+    let settings = crate::current_settings(app);
+    let mut secrets = vec![settings.api_key, settings.cloud_api_key, settings.voice_api_key];
+    secrets.extend(crate::mcp::secret_values(&settings.connections));
+    secrets.extend(crate::mcp_oauth::secrets());
+    clean_secrets(secrets)
+}
+
+/// Longest first, so a key that contains another is removed whole.
+fn clean_secrets(secrets: Vec<String>) -> Vec<String> {
+    let mut secrets: Vec<String> = secrets.into_iter().map(|s| s.trim().to_string()).filter(|s| s.chars().count() >= 8).collect();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
+}
+
 /// Field names whose values are secrets wherever they appear.
 static SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|client[_-]?secret|password|passwd|authorization|cookie)$").unwrap()
 });
 
 /// Secrets inside free text: `Bearer ...`, `key=value` pairs, and well-known token shapes.
-static SECRET_TEXT: LazyLock<[(Regex, &'static str); 3]> = LazyLock::new(|| {
+static SECRET_TEXT: LazyLock<[(Regex, &'static str); 5]> = LazyLock::new(|| {
     [
+        // A login inside a URL, and a URL's query string, can both carry credentials.
+        (Regex::new(r#"(?i)\b(https?://)[^/\s"'<>@]+@"#).unwrap(), "$1"),
+        (Regex::new(r#"(?i)\b(https?://[^\s"'<>?#]+)\?[^\s"'<>#]*"#).unwrap(), "$1?[redacted]"),
         (Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap(), "$1 [redacted]"),
         (
             Regex::new(r#"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|password|passwd)(\\?["']?\s*[:=]\s*\\?["']?)[^\s"'\\,;&}]+"#).unwrap(),
@@ -72,22 +97,24 @@ static SECRET_TEXT: LazyLock<[(Regex, &'static str); 3]> = LazyLock::new(|| {
     ]
 });
 
-fn redact(text: &str) -> String {
-    SECRET_TEXT.iter().fold(text.to_string(), |text, (pattern, with)| pattern.replace_all(&text, *with).into_owned())
+fn redact(text: &str, secrets: &[String]) -> String {
+    let text = secrets.iter().fold(text.to_string(), |text, secret| text.replace(secret.as_str(), REDACTED));
+    SECRET_TEXT.iter().fold(text, |text, (pattern, with)| pattern.replace_all(&text, *with).into_owned())
 }
 
-/// Replaces secrets throughout an event: values under secret-named fields, and secrets in text.
-// ponytail: pattern list, not a guarantee; add a shape here when a new provider's keys show up.
-fn scrub(value: &mut Value) {
+/// Replaces secrets throughout an event: the user's own keys word for word, values under
+/// secret-named fields, URL logins and queries, and well-known token shapes in text.
+// ponytail: known values plus patterns, not a guarantee; add a shape here when a new provider's keys show up.
+fn scrub(value: &mut Value, secrets: &[String]) {
     match value {
-        Value::String(text) => *text = redact(text),
-        Value::Array(items) => items.iter_mut().for_each(scrub),
+        Value::String(text) => *text = redact(text, secrets),
+        Value::Array(items) => items.iter_mut().for_each(|item| scrub(item, secrets)),
         Value::Object(fields) => {
             for (key, field) in fields.iter_mut() {
                 if SECRET_KEY.is_match(key) && !field.is_null() {
                     *field = json!(REDACTED);
                 } else {
-                    scrub(field);
+                    scrub(field, secrets);
                 }
             }
         }
@@ -118,10 +145,10 @@ mod tests {
         for n in 0..KEEP + 5 {
             std::fs::write(dir.join(format!("{n:04}.jsonl")), "").unwrap();
         }
-        let trace = Trace::in_dir(&dir, "find my notes");
+        let trace = Trace::in_dir(&dir, "find my notes", Vec::new());
         trace.event("tool", json!({ "tool": "read_file", "ms": 3 }));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP);
-        let text = std::fs::read_to_string(trace.0.as_ref().unwrap()).unwrap();
+        let text = std::fs::read_to_string(trace.path.as_ref().unwrap()).unwrap();
         let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines[0]["kind"], "start");
         assert_eq!(lines[0]["request"], "find my notes");
@@ -139,11 +166,17 @@ mod tests {
             "result": "{\"token\":\"t0ps3cret\",\"name\":\"kept\"} key sk-ant-REDACTMEREDACTMEREDACTME and ghp_abcdefghijklmnopqrstuvwxyz0123",
             "ms": 3,
         });
-        scrub(&mut event);
+        scrub(&mut event, &[]);
         let text = event.to_string();
         for leaked in ["abc123", "Bearer x", "eyJhbGci", "hunter22", "t0ps3cret", "REDACTME", "ghp_abc"] {
             assert!(!text.contains(leaked), "{leaked} leaked: {text}");
         }
+        // The user's own keys go word for word, whatever their shape; URL logins and queries go too.
+        let secrets = clean_secrets(vec!["my-own-weird-key-123".into(), "short".into(), " my-own-weird-key-123 ".into()]);
+        assert_eq!(secrets, ["my-own-weird-key-123"], "trimmed, deduped, short values dropped");
+        let mut own = json!({ "result": "used my-own-weird-key-123 at https://bob:pw@api.example.com/v1/run?key=zzz&x=1 then short" });
+        scrub(&mut own, &secrets);
+        assert_eq!(own["result"], "used [redacted] at https://api.example.com/v1/run?[redacted] then short");
         assert_eq!(event["tool"], "mcp");
         assert_eq!(event["ms"], 3);
         assert!(text.contains("kept") && text.contains("curl"), "{text}");

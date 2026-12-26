@@ -609,7 +609,7 @@ fn persist_current(app: &AppHandle) {
     let _ = persist_store(app, &snapshot);
 }
 
-fn current_settings(app: &AppHandle) -> llm::Settings {
+pub(crate) fn current_settings(app: &AppHandle) -> llm::Settings {
     let mut settings = settings_path(app)
         .map(read_or_default::<llm::Settings>)
         .unwrap_or_default()
@@ -1652,6 +1652,7 @@ pub fn run() {
             if let Ok(dir) = app.path().app_data_dir() {
                 mcp_oauth::set_dir(dir);
             }
+            agents::restore(app.handle());
             #[cfg(windows)]
             for window in app.webview_windows().values() {
                 screen::exclude(window);

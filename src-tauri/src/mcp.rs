@@ -65,6 +65,17 @@ impl Drop for Client {
 // Per-server locks if several connections are used at once.
 static CLIENTS: Mutex<Option<HashMap<String, Client>>> = Mutex::new(None);
 
+/// The values of every connection's `KEY=value` environment lines, `${NAME}` expanded: the
+/// tokens MCP servers are given, so the audit trace can remove them word for word.
+pub(crate) fn secret_values(connections: &[Connection]) -> Vec<String> {
+    connections
+        .iter()
+        .flat_map(|connection| &connection.env)
+        .filter_map(|line| line.split_once('='))
+        .map(|(_, value)| expand(value.trim()))
+        .collect()
+}
+
 /// `${NAME}` reads the secret from Nova's own environment, so settings.json never has to hold it.
 fn expand(value: &str) -> String {
     match value.strip_prefix("${").and_then(|rest| rest.strip_suffix('}')) {

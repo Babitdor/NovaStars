@@ -299,6 +299,12 @@ fn resolve(app: &AppHandle, step: &Value, x_key: &str, y_key: &str, text_key: &s
         (Some(x), Some(y)) => crate::screen::desktop_point(base, x, y),
         _ => return Err(format!("This step needs {text_key} (visible text) or {x_key} and {y_key} (0-10000).")),
     };
+    if verify {
+        // First the window: the one under the point must be the one the screenshot showed there.
+        crate::screen::window_still_there(app, point)
+            .map_err(|why| format!("{why} Nothing was done. Take a new screenshot and aim again, or name the visible text."))?;
+    }
+    // Then the pixels, which also catch changes inside the same window.
     if verify && crate::screen::changed_since_shot(app, point).unwrap_or(true) {
         return Err("The screen there changed since your last screenshot, so nothing was done. Take a new screenshot and aim again, or name the visible text.".into());
     }

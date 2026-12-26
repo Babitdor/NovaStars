@@ -6,7 +6,7 @@
 //! Policy lives here because it needs the page: only public http(s) destinations are opened;
 //! open, back, click and type each ask with their exact target unless confirmations are off; a
 //! click on a risky label always asks; and typing into a password field is refused. Reads
-//! (state, screenshot, scroll) never ask. Page text is
+//! (state, screenshot, scroll) only ask when they would first open the browser window. Page text is
 //! returned marked as untrusted. Redirects and sub-requests made by the page itself are the
 //! browser's own, not re-checked.
 //!
@@ -222,6 +222,11 @@ pub fn run(profile: &Path, args: &Value, skip_allow: bool, confirm: &dyn Fn(&str
         return Ok(("Browser closed.".into(), None));
     }
     if guard.as_mut().is_none_or(|b| b.child.try_wait().ok().flatten().is_some()) {
+        // A read that has to start the browser opens a window on the user's screen, so it asks
+        // like any other change (open, back, click and type already ask for themselves).
+        if !skip_allow && matches!(action, "state" | "screenshot" | "scroll") && !confirm("open Nova's browser window?", "It starts with a blank page.") {
+            return Ok(("The user said no, so the browser was not opened.".into(), None));
+        }
         *guard = Some(Browser::launch(profile)?);
     }
     let browser = guard.as_mut().expect("just launched");
