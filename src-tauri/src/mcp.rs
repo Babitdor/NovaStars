@@ -65,6 +65,33 @@ impl Drop for Client {
 // Per-server locks if several connections are used at once.
 static CLIENTS: Mutex<Option<HashMap<String, Client>>> = Mutex::new(None);
 
+/// The values of every connection's `KEY=value` environment lines, `${NAME}` expanded: the
+/// tokens MCP servers are given, so the audit trace can remove them word for word.
+pub(crate) fn secret_values(connections: &[Connection]) -> Vec<String> {
+    connections
+        .iter()
+        .flat_map(|connection| &connection.env)
+        .filter_map(|line| line.split_once('='))
+        .map(|(_, value)| expand(value.trim()))
+        .collect()
+}
+
+/// `${NAME}` reads the secret from Nova's own environment, so settings.json never has to hold it.
+fn expand(value: &str) -> String {
+    match value.strip_prefix("${").and_then(|rest| rest.strip_suffix('}')) {
+        Some(name) => std::env::var(name).unwrap_or_default(),
+        None => value.to_string(),
+    }
+}
+
+/// Adds the signed-in token, if this connection has one.
+fn authed(request: reqwest::blocking::RequestBuilder, name: &str) -> reqwest::blocking::RequestBuilder {
+    match crate::mcp_oauth::bearer(name) {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    }
+}
+
 /// `Linear Issues!` → `linear_issues`: the part of a tool name OpenAI-style APIs accept.
 pub fn slug(name: &str) -> String {
     let mut out: String = name
@@ -89,7 +116,7 @@ impl Client {
             command.args(&config.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
             for line in &config.env {
                 if let Some((key, value)) = line.split_once('=') {
-                    command.env(key.trim(), value.trim());
+                    command.env(key.trim(), expand(value.trim()));
                 }
             }
             #[cfg(windows)]
@@ -156,7 +183,7 @@ impl Client {
         match &mut self.transport {
             Transport::Stdio { stdin, .. } => writeln!(stdin, "{message}").and_then(|_| stdin.flush()).map_err(|e| e.to_string()),
             Transport::Http { url, session, client } => {
-                let mut request = client.post(url.as_str()).header("Accept", "application/json, text/event-stream").json(&message);
+                let mut request = authed(client.post(url.as_str()).header("Accept", "application/json, text/event-stream").json(&message), &self.config.name);
                 if let Some(id) = session {
                     request = request.header("Mcp-Session-Id", id.as_str());
                 }
@@ -184,7 +211,7 @@ impl Client {
                 }
             }
             Transport::Http { url, session, client } => {
-                let mut request = client.post(url.as_str()).header("Accept", "application/json, text/event-stream").json(&message);
+                let mut request = authed(client.post(url.as_str()).header("Accept", "application/json, text/event-stream").json(&message), &self.config.name);
                 if let Some(sid) = session.as_ref() {
                     request = request.header("Mcp-Session-Id", sid.as_str());
                 }
@@ -194,6 +221,9 @@ impl Client {
                 }
                 let status = response.status();
                 let body = response.text().map_err(|e| e.to_string())?;
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err(format!("{} needs you to sign in (Setup → Connections → Sign in).", self.config.name));
+                }
                 if !status.is_success() {
                     return Err(format!("{} answered {status}.", self.config.name));
                 }
@@ -239,23 +269,79 @@ fn with_client<T>(config: &Connection, f: impl FnOnce(&mut Client) -> Result<T, 
     result
 }
 
-/// The tool list, in the agent's function shape. A server that fails to start is skipped.
-pub fn specs(connections: &[Connection]) -> Vec<Value> {
+/// Past this many tools the list would crowd the model's context, so it gets two meta tools
+/// (`mcp_search`, `mcp_call`) instead and finds the rest by keyword.
+const LAZY_ABOVE: usize = 12;
+const SEARCH_HITS: usize = 8;
+
+/// Every enabled server's tools as (full name, description, schema). A server that fails to
+/// start is skipped.
+fn catalog(connections: &[Connection]) -> Vec<(String, String, Value)> {
     let mut out = Vec::new();
     for config in connections.iter().filter(|c| c.enabled && !c.name.trim().is_empty()) {
         let Ok(tools) = with_client(config, |client| Ok(client.tools.clone())) else { continue };
         for tool in tools {
-            out.push(json!({
-                "type": "function",
-                "function": {
-                    "name": tool_name(&config.name, &tool.name),
-                    "description": format!("[{}] {}", config.name, tool.description),
-                    "parameters": tool.schema,
-                }
-            }));
+            out.push((tool_name(&config.name, &tool.name), format!("[{}] {}", config.name, tool.description), tool.schema));
         }
     }
     out
+}
+
+fn function(name: &str, description: &str, parameters: Value) -> Value {
+    json!({ "type": "function", "function": { "name": name, "description": description, "parameters": parameters } })
+}
+
+/// The tool list, in the agent's function shape.
+pub fn specs(connections: &[Connection]) -> Vec<Value> {
+    let all = catalog(connections);
+    if all.len() <= LAZY_ABOVE {
+        return all.into_iter().map(|(name, description, schema)| function(&name, &description, schema)).collect();
+    }
+    vec![
+        function(
+            "mcp_search",
+            &format!("Search the {} tools of the connected servers by keyword. Returns tool names, descriptions and argument schemas; call one with mcp_call.", all.len()),
+            json!({ "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] }),
+        ),
+        function(
+            "mcp_call",
+            "Call a connected server's tool found with mcp_search. `name` is the full tool name (mcp__server__tool); `arguments` follows its schema.",
+            json!({ "type": "object", "properties": { "name": { "type": "string" }, "arguments": { "type": "object" } }, "required": ["name"] }),
+        ),
+    ]
+}
+
+/// Lexical ranking: how many query words appear in the name or description, best first.
+fn rank(entries: &[(String, String, Value)], query: &str, limit: usize) -> Vec<usize> {
+    let words: Vec<String> = query.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1).map(str::to_string).collect();
+    let mut scored: Vec<(usize, usize)> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (name, description, _))| {
+            let haystack = format!("{name} {description}").to_lowercase();
+            (i, words.iter().filter(|w| haystack.contains(w.as_str())).count())
+        })
+        .filter(|(_, score)| *score > 0)
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored.into_iter().take(limit).map(|(i, _)| i).collect()
+}
+
+/// The `mcp_search` answer.
+pub fn search(connections: &[Connection], query: &str) -> String {
+    let all = catalog(connections);
+    let hits = rank(&all, query, SEARCH_HITS);
+    if hits.is_empty() {
+        return "No connected tool matched. Try other or more concrete words.".into();
+    }
+    hits.into_iter()
+        .map(|i| {
+            let (name, description, schema) = &all[i];
+            let schema: String = schema.to_string().chars().take(600).collect();
+            format!("{name}: {description}\nschema: {schema}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Which connection and tool an `mcp__…` name points at, and whether it is read-only.
@@ -301,6 +387,19 @@ pub fn test(config: &Connection) -> Result<Vec<Tool>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_ranks_by_matching_words_and_secrets_expand_from_the_environment() {
+        let entry = |name: &str, description: &str| (name.to_string(), description.to_string(), json!({}));
+        let all = [entry("mcp__a__create_issue", "[a] Create an issue"), entry("mcp__a__list_docs", "[a] List documents"), entry("mcp__b__create_doc", "[b] Create a document")];
+        assert_eq!(rank(&all, "create document", 8), [2, 0, 1]);
+        assert!(rank(&all, "weather", 8).is_empty());
+        assert_eq!(rank(&all, "create document", 1), [2]);
+        std::env::set_var("NOVA_TEST_SECRET", "s3");
+        assert_eq!(expand("${NOVA_TEST_SECRET}"), "s3");
+        assert_eq!(expand("plain"), "plain");
+        assert_eq!(expand("${NOVA_TEST_MISSING_VAR}"), "");
+    }
 
     #[test]
     fn names_are_safe_for_function_calling() {

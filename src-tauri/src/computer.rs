@@ -7,8 +7,9 @@
 //! - `type_into_field` types into the text field the user was hovering when they asked.
 //! - `look_at_pointer` and `read_screen` let Nova gather context itself instead of asking for it.
 //!
-//! Safety: everything here is an action (actions must be allowed). The first step of a request
-//! asks once for the whole task; destructive-looking targets and keys always ask again. Nova's
+//! Safety: everything here is an action (actions must be allowed). Each `computer` call shows its
+//! exact steps and asks; a yes covers those steps once. Destructive-looking targets and keys ask
+//! again, and a position from a screenshot is refused if the screen there has changed since. Nova's
 //! own windows are never clicked, password fields are never typed into or read, and Esc stops a
 //! run between steps. The pointer moves visibly and a ring marks each target, so the user can see
 //! what is about to happen.
@@ -34,11 +35,6 @@ const HOVER_FRESH: Duration = Duration::from_secs(120);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
-thread_local! {
-    /// The user said yes to "use your mouse and keyboard" for this request (one agent run per thread).
-    static GRANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Where the pointer last rested outside Nova's own windows, and when.
 static HOVER: Mutex<Option<(i32, i32, Instant)>> = Mutex::new(None);
 /// The editable field under that point, captured when a request started.
@@ -56,10 +52,9 @@ pub fn stop() {
     STOP.store(true, Ordering::Release);
 }
 
-/// A new request starts with no grant and no stop.
+/// A new request starts with no stop.
 pub fn begin_run() {
     STOP.store(false, Ordering::Release);
-    GRANTED.with(|granted| granted.set(false));
 }
 
 /// Called by the follow loop every frame the pointer is outside Nova.
@@ -291,17 +286,29 @@ fn match_words(line: &Line, query: &str) -> Option<RECT> {
     })
 }
 
-/// A step's target: `target` text, or x and y in the last screenshot.
-fn resolve(app: &AppHandle, step: &Value, x_key: &str, y_key: &str, text_key: &str) -> Result<POINT, String> {
+/// A step's target: `target` text, or x and y in the last screenshot. With `verify`, a position is
+/// refused when the screen around it no longer looks like that screenshot: the model would be
+/// aiming at something it never saw. Text targets are read fresh, so they need no check.
+fn resolve(app: &AppHandle, step: &Value, x_key: &str, y_key: &str, text_key: &str, verify: bool) -> Result<POINT, String> {
     if let Some(text) = step.get(text_key).and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
         return locate(app, text.trim()).map(center);
     }
     let base = crate::screen::last_shot_region(app).ok_or("Give a target (visible text) or take a screenshot first for x and y.")?;
     let read = |key: &str| step.get(key).and_then(Value::as_f64).filter(|v| (0.0..=10000.0).contains(v)).map(|v| v as u32);
-    match (read(x_key), read(y_key)) {
-        (Some(x), Some(y)) => Ok(crate::screen::desktop_point(base, x, y)),
-        _ => Err(format!("This step needs {text_key} (visible text) or {x_key} and {y_key} (0-10000).")),
+    let point = match (read(x_key), read(y_key)) {
+        (Some(x), Some(y)) => crate::screen::desktop_point(base, x, y),
+        _ => return Err(format!("This step needs {text_key} (visible text) or {x_key} and {y_key} (0-10000).")),
+    };
+    if verify {
+        // First the window: the one under the point must be the one the screenshot showed there.
+        crate::screen::window_still_there(app, point)
+            .map_err(|why| format!("{why} Nothing was done. Take a new screenshot and aim again, or name the visible text."))?;
     }
+    // Then the pixels, which also catch changes inside the same window.
+    if verify && crate::screen::changed_since_shot(app, point).unwrap_or(true) {
+        return Err("The screen there changed since your last screenshot, so nothing was done. Take a new screenshot and aim again, or name the visible text.".into());
+    }
+    Ok(point)
 }
 
 /// Never act on Nova itself. If Nova's panel covers the target, it steps aside first.
@@ -390,13 +397,15 @@ pub fn hover_context() -> String {
 
 // ---------- tools ----------
 
-fn granted(skip_allow: bool, goal: &str, confirm: &dyn Fn(&str, &str) -> bool) -> bool {
-    if skip_allow || GRANTED.with(std::cell::Cell::get) {
-        return true;
-    }
-    let yes = confirm("let Nova use your mouse and keyboard for this?", goal);
-    GRANTED.with(|granted| granted.set(yes));
-    yes
+/// The exact steps of one call, as the user is shown them. A yes covers only these steps, once;
+/// the next call asks again, and a no authorizes nothing.
+fn describe(goal: &str, steps: &[Value]) -> String {
+    let lines: Vec<String> = steps.iter().enumerate().map(|(i, step)| format!("{}. {step}", i + 1)).collect();
+    if goal.trim().is_empty() { lines.join("\n") } else { format!("{}\n{}", goal.trim(), lines.join("\n")) }
+}
+
+fn granted(skip_allow: bool, goal: &str, steps: &[Value], confirm: &dyn Fn(&str, &str) -> bool) -> bool {
+    skip_allow || confirm("let Nova do these steps with your mouse and keyboard?", &describe(goal, steps))
 }
 
 fn focused_is_editable() -> Result<(), String> {
@@ -444,16 +453,20 @@ pub(crate) fn run(app: &AppHandle, args: &Value, skip_allow: bool, confirm: &dyn
         return Err(format!("Give 1 to {MAX_STEPS} steps."));
     }
     let goal = args.get("goal").and_then(Value::as_str).unwrap_or_default();
-    if !granted(skip_allow, goal, confirm) {
+    if !granted(skip_allow, goal, steps, confirm) {
         return Ok(Outcome { image: None, content: "The user said no, so Nova didn't touch the mouse or keyboard.".into() });
     }
     let mut log = Vec::new();
+    // Positions are checked against the screenshot until a step changes the screen; after that
+    // the batch is the model's own plan for what its earlier steps will open.
+    let mut acted = false;
     for (index, step) in steps.iter().enumerate() {
         if stopped() {
             log.push("Stopped: the user pressed Esc.".to_string());
             break;
         }
         let what = step.get("do").and_then(Value::as_str).unwrap_or_default();
+        let verify = !acted;
         let label = step.get("target").or_else(|| step.get("label")).and_then(Value::as_str).unwrap_or_default().trim().to_string();
         let result = (|| -> Result<String, String> {
             match what {
@@ -463,7 +476,7 @@ pub(crate) fn run(app: &AppHandle, args: &Value, skip_allow: bool, confirm: &dyn
                     {
                         return Ok(format!("skipped {what} on \"{label}\": the user said no"));
                     }
-                    let point = resolve(app, step, "x", "y", "target")?;
+                    let point = resolve(app, step, "x", "y", "target", verify)?;
                     clear_of_nova(app, point)?;
                     show_target(app, point, &label);
                     glide(point)?;
@@ -476,8 +489,8 @@ pub(crate) fn run(app: &AppHandle, args: &Value, skip_allow: bool, confirm: &dyn
                     Ok(format!("{what} {}", if label.is_empty() { format!("at {},{}", point.x, point.y) } else { format!("\"{label}\"") }))
                 }
                 "drag" => {
-                    let from = resolve(app, step, "x", "y", "target")?;
-                    let to = resolve(app, step, "x2", "y2", "to")?;
+                    let from = resolve(app, step, "x", "y", "target", verify)?;
+                    let to = resolve(app, step, "x2", "y2", "to", verify)?;
                     clear_of_nova(app, from)?;
                     show_target(app, from, &label);
                     glide(from)?;
@@ -489,7 +502,7 @@ pub(crate) fn run(app: &AppHandle, args: &Value, skip_allow: bool, confirm: &dyn
                 }
                 "scroll" => {
                     if step.get("target").is_some() || step.get("x").is_some() {
-                        let point = resolve(app, step, "x", "y", "target")?;
+                        let point = resolve(app, step, "x", "y", "target", verify)?;
                         clear_of_nova(app, point)?;
                         glide(point)?;
                     }
@@ -503,7 +516,7 @@ pub(crate) fn run(app: &AppHandle, args: &Value, skip_allow: bool, confirm: &dyn
                         return Err(format!("type needs text, up to {MAX_TYPE} characters"));
                     }
                     if step.get("into").is_some() || step.get("x").is_some() {
-                        let point = resolve(app, step, "x", "y", "into")?;
+                        let point = resolve(app, step, "x", "y", "into", verify)?;
                         clear_of_nova(app, point)?;
                         show_target(app, point, "typing here");
                         glide(point)?;
@@ -530,6 +543,7 @@ pub(crate) fn run(app: &AppHandle, args: &Value, skip_allow: bool, confirm: &dyn
                 other => Err(format!("unknown step \"{other}\"; use move, click, double_click, right_click, drag, scroll, type, key or wait")),
             }
         })();
+        acted |= !matches!(what, "wait" | "move" | "hover");
         match result {
             Ok(done) => log.push(format!("{}. {done}", index + 1)),
             Err(error) => {

@@ -223,7 +223,107 @@ pub struct CaptureState {
     sequence: u64,
     /// The region the agent's last `screenshot` call captured: pixel marks on `draw` resolve
     /// against it, exactly like the reference design's screenshot→draw pairing.
-    last_shot: Option<(RECT, Instant)>,
+    /// Its pixels and windows are kept too, so an action aimed by position can check the screen
+    /// still looks the way the model saw it.
+    last_shot: Option<(Frame, WindowMap, Instant)>,
+}
+
+/// Which top-level window owned each point of a grid over the screenshot, and where each of those
+/// windows was. Sampling with the system's own hit test (rather than walking the z-order) gets
+/// cloaked, transparent and minimized windows right for free.
+pub(crate) struct WindowMap {
+    region: RECT,
+    /// `0` where nothing, or one of Nova's own windows, was under the point.
+    owners: Vec<isize>,
+    rects: std::collections::HashMap<isize, RECT>,
+}
+
+// ponytail: a fixed 64x36 grid (2,304 hit tests, a few ms); finer if clicks near window edges get refused.
+const MAP_COLS: i32 = 64;
+const MAP_ROWS: i32 = 36;
+
+/// The root window under a point, and its rectangle; `None` for nothing or one of Nova's windows.
+fn window_under(app: &AppHandle, point: POINT) -> Option<(isize, RECT)> {
+    let root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+    if root.is_invalid() || app.webview_windows().values().any(|w| w.hwnd().is_ok_and(|ours| ours.0 == root.0)) {
+        return None;
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(root, &mut rect) }.ok()?;
+    Some((root.0 as isize, rect))
+}
+
+fn grid_point(region: RECT, col: i32, row: i32) -> POINT {
+    POINT {
+        x: region.left + col * (region.right - region.left - 1).max(0) / (MAP_COLS - 1),
+        y: region.top + row * (region.bottom - region.top - 1).max(0) / (MAP_ROWS - 1),
+    }
+}
+
+impl WindowMap {
+    fn capture(app: &AppHandle, region: RECT) -> Self {
+        let mut map = Self { region, owners: Vec::with_capacity((MAP_COLS * MAP_ROWS) as usize), rects: Default::default() };
+        for row in 0..MAP_ROWS {
+            for col in 0..MAP_COLS {
+                let owner = window_under(app, grid_point(region, col, row)).map_or(0, |(hwnd, rect)| {
+                    map.rects.insert(hwnd, rect);
+                    hwnd
+                });
+                map.owners.push(owner);
+            }
+        }
+        map
+    }
+
+    /// Whether `now` (the window under `point` at this moment, and its rectangle) is the window
+    /// the model saw there, unmoved. The grid samples around the point all count, so a target near
+    /// a window's edge isn't refused for landing between samples. `None` when the screenshot had
+    /// nothing known there (Nova's own panel was over it), so there is nothing to compare.
+    pub(crate) fn same_window(&self, point: POINT, now: Option<(isize, RECT)>) -> Option<Result<(), &'static str>> {
+        let (width, height) = ((self.region.right - self.region.left - 1).max(1), (self.region.bottom - self.region.top - 1).max(1));
+        let fx = i64::from(point.x - self.region.left) * i64::from(MAP_COLS - 1);
+        let fy = i64::from(point.y - self.region.top) * i64::from(MAP_ROWS - 1);
+        if fx < 0 || fy < 0 || fx > i64::from(width) * i64::from(MAP_COLS - 1) || fy > i64::from(height) * i64::from(MAP_ROWS - 1) {
+            return Some(Err("That point is outside the last screenshot."));
+        }
+        let (c0, r0) = ((fx / i64::from(width)) as i32, (fy / i64::from(height)) as i32);
+        let near: Vec<isize> = [(c0, r0), (c0 + 1, r0), (c0, r0 + 1), (c0 + 1, r0 + 1)]
+            .into_iter()
+            .filter(|&(c, r)| c < MAP_COLS && r < MAP_ROWS)
+            .map(|(c, r)| self.owners[(r * MAP_COLS + c) as usize])
+            .filter(|&owner| owner != 0)
+            .collect();
+        if near.is_empty() {
+            return None;
+        }
+        let Some((hwnd, rect)) = now else {
+            return Some(Err("The window that was there is gone or covered."));
+        };
+        if !near.contains(&hwnd) {
+            return Some(Err("A different window is there now."));
+        }
+        if self.rects.get(&hwnd) != Some(&rect) {
+            return Some(Err("That window moved or changed size."));
+        }
+        Some(Ok(()))
+    }
+}
+
+/// NOCA's preflight for a position: the window under it is the one the screenshot showed there,
+/// in the same place. `Ok` when that holds or there is nothing recorded to compare with.
+pub(crate) fn window_still_there(app: &AppHandle, point: POINT) -> Result<(), String> {
+    if target_window(app, point).is_err() {
+        // Nova's own panel is over the point: it steps aside before acting, and the pixel check
+        // (Nova is invisible to captures) still guards the target.
+        return Ok(());
+    }
+    let now = window_under(app, point);
+    let state = app.state::<ScreenState>();
+    let state = state.lock().map_err(|error| error.to_string())?;
+    match state.last_shot.as_ref().and_then(|(_, map, _)| map.same_window(point, now)) {
+        Some(Err(reason)) => Err(reason.to_string()),
+        _ => Ok(()),
+    }
 }
 pub type ScreenState = Mutex<CaptureState>;
 
@@ -256,10 +356,54 @@ unsafe extern "system" fn monitor_enum_proc(
 
 /// Remembers where the agent's screenshot came from, so `draw` marks resolve the way the model
 /// saw the screen. Five minutes old means the picture is gone; the model re-shoots.
-pub(crate) fn remember_shot(app: &AppHandle, region: RECT) {
+pub(crate) fn remember_shot(app: &AppHandle, frame: Frame) {
+    let region = frame.region;
     if let Ok(mut state) = app.state::<ScreenState>().lock() {
-        state.last_shot = Some((region, Instant::now()));
+        state.last_shot = Some((frame, WindowMap::capture(app, region), Instant::now()));
     }
+}
+
+/// Whether the screen around `point` changed since the agent's last screenshot, so an action
+/// aimed by position at what the model saw would land on something else. `None` when there is no
+/// screenshot to compare with.
+pub(crate) fn changed_since_shot(app: &AppHandle, point: POINT) -> Option<bool> {
+    let region = last_shot_region(app)?;
+    let state = app.state::<ScreenState>();
+    let edge = state.lock().ok()?.last_shot.as_ref().map(|(frame, _, _)| frame.width.max(frame.height))?;
+    // Capture without holding the lock; the same long edge gives the same size, so pixels compare.
+    let now = Frame::capture(region, edge).ok()?;
+    let state = state.lock().ok()?;
+    let (then, _, _) = state.last_shot.as_ref()?;
+    if then.region != now.region || then.width != now.width || then.height != now.height {
+        return Some(true);
+    }
+    let x = i64::from(point.x - region.left) * i64::from(then.width) / i64::from((region.right - region.left).max(1));
+    let y = i64::from(point.y - region.top) * i64::from(then.height) / i64::from((region.bottom - region.top).max(1));
+    Some(patch_changed(&then.pixels, &now.pixels, then.width, then.height, x as i32, y as i32))
+}
+
+/// Compares the square of BGRA pixels around (x, y) in two same-size frames. A pixel counts as
+/// changed when its brightness moved by more than a little (cursor-free captures, so noise is
+/// small); the patch counts as changed when a fifth of it did.
+// ponytail: fixed patch and thresholds; tune here if hover highlights cause false "stale" refusals.
+pub(crate) fn patch_changed(a: &[u8], b: &[u8], width: i32, height: i32, x: i32, y: i32) -> bool {
+    const RADIUS: i32 = 24;
+    const PIXEL_DELTA: i32 = 32;
+    let luma = |px: &[u8], i: usize| i32::from(px[i]) + i32::from(px[i + 1]) + i32::from(px[i + 2]);
+    let (mut seen, mut changed) = (0u32, 0u32);
+    for row in (y - RADIUS).max(0)..(y + RADIUS).min(height) {
+        for col in (x - RADIUS).max(0)..(x + RADIUS).min(width) {
+            let i = ((row * width + col) * 4) as usize;
+            if i + 2 >= a.len() || i + 2 >= b.len() {
+                continue;
+            }
+            seen += 1;
+            if (luma(a, i) - luma(b, i)).abs() > PIXEL_DELTA * 3 {
+                changed += 1;
+            }
+        }
+    }
+    seen == 0 || changed * 5 > seen
 }
 
 pub(crate) fn last_shot_region(app: &AppHandle) -> Option<RECT> {
@@ -268,8 +412,8 @@ pub(crate) fn last_shot_region(app: &AppHandle) -> Option<RECT> {
         .ok()?
         .last_shot
         .as_ref()
-        .filter(|(_, at)| at.elapsed() < Duration::from_secs(300))
-        .map(|(region, _)| *region)
+        .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(300))
+        .map(|(frame, _, _)| frame.region)
 }
 
 pub(crate) fn monitor_under_cursor() -> Result<RECT, String> {
@@ -1088,6 +1232,55 @@ fn perform_mouse_checked(app: &AppHandle, id: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_position_passes_only_over_the_same_unmoved_window() {
+        let region = RECT { left: 0, top: 0, right: 640, bottom: 360 };
+        let (left, right) = (RECT { left: 0, top: 0, right: 320, bottom: 360 }, RECT { left: 320, top: 0, right: 640, bottom: 360 });
+        // Window 1 owns the left half, window 2 the right half, Nova (0) the bottom-right corner.
+        let mut map = WindowMap { region, owners: Vec::new(), rects: [(1, left), (2, right)].into() };
+        for row in 0..MAP_ROWS {
+            for col in 0..MAP_COLS {
+                let point = grid_point(region, col, row);
+                map.owners.push(if point.x >= 600 && point.y >= 320 { 0 } else if point.x < 320 { 1 } else { 2 });
+            }
+        }
+        let at = |x, y| POINT { x, y };
+        assert_eq!(map.same_window(at(100, 100), Some((1, left))), Some(Ok(())));
+        assert_eq!(map.same_window(at(100, 100), Some((2, right))), Some(Err("A different window is there now.")));
+        let moved = RECT { left: 10, ..left };
+        assert_eq!(map.same_window(at(100, 100), Some((1, moved))), Some(Err("That window moved or changed size.")));
+        assert_eq!(map.same_window(at(100, 100), None), Some(Err("The window that was there is gone or covered.")));
+        // On the boundary, either neighbour counts.
+        assert_eq!(map.same_window(at(320, 100), Some((1, left))), Some(Ok(())));
+        assert_eq!(map.same_window(at(320, 100), Some((2, right))), Some(Ok(())));
+        // Nothing known (Nova's panel was there): nothing to compare.
+        assert_eq!(map.same_window(at(639, 359), Some((2, right))), None);
+        assert!(matches!(map.same_window(at(900, 100), Some((2, right))), Some(Err(_))));
+    }
+
+    #[test]
+    fn a_patch_counts_as_changed_only_when_enough_of_it_moved() {
+        let (w, h) = (100, 100);
+        let before = vec![40u8; (w * h * 4) as usize];
+        let mut after = before.clone();
+        // Light noise everywhere is not a change.
+        after.iter_mut().for_each(|b| *b += 10);
+        assert!(!patch_changed(&before, &after, w, h, 50, 50));
+        // A new bright window over the target is.
+        for row in 30..70 {
+            for col in 30..70 {
+                let i = ((row * w + col) * 4) as usize;
+                after[i..i + 3].fill(220);
+            }
+        }
+        assert!(patch_changed(&before, &after, w, h, 50, 50));
+        // The same change far from the target doesn't matter.
+        assert!(!patch_changed(&before, &after, w, h, 5, 95));
+        // A point off the frame has nothing to compare: treat it as changed.
+        assert!(patch_changed(&before, &after, w, h, 500, 500));
+    }
+
     #[test]
     #[ignore = "uses an installed Windows OCR language and an optional local PaddleOCR service"]
     fn benchmark_ocr_snip() {

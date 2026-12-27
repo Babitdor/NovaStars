@@ -247,6 +247,16 @@ pub fn check_command(command: &str) -> Verdict {
     Verdict::ask(format!("run `{}`?", first_words(command, 12)))
 }
 
+/// For the persistent shell, where state survives and commands chain: "read-only" holds only for
+/// a lone command, so anything with a separator, pipe, redirect or substitution asks instead.
+pub fn check_shell(command: &str) -> Verdict {
+    let verdict = check_command(command);
+    if matches!(verdict.level, Level::Safe) && command.contains([';', '|', '&', '<', '>', '$', '`', '(', '\n']) {
+        return Verdict::ask(format!("run `{}`?", first_words(command.trim(), 12)));
+    }
+    verdict
+}
+
 /// Click labels that can spend money or destroy data, regardless of any skip-confirm setting.
 /// Wired into the screen-action tools in the next phase; the rule and its test land now so the
 /// safety module stays the single point of truth.
@@ -413,6 +423,14 @@ mod tests {
             assert_eq!(check_command(dangerous).level, Level::Block, "{dangerous}");
         }
         assert_eq!(check_command("").level, Level::Block);
+    }
+
+    #[test]
+    fn a_chained_read_only_command_asks_in_the_persistent_shell() {
+        assert!(matches!(check_shell("git status").level, Level::Safe));
+        assert!(matches!(check_shell("ls; Remove-Item x").level, Level::Ask));
+        assert!(matches!(check_shell("dir | more").level, Level::Ask));
+        assert!(matches!(check_shell("Remove-Item -Recurse x").level, Level::Block));
     }
 
     #[test]

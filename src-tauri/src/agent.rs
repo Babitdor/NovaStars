@@ -7,8 +7,14 @@
 //! This is Nova's Rust agent framework: the provider adapters stay thin, while tools, budgets,
 //! confirmations, streaming, and message shaping live here.
 
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use serde_json::json;
 
+use crate::audit::Trace;
 use crate::brain::Brain;
 use crate::companion::Image;
 use crate::llm::{self, Provider, Settings};
@@ -27,6 +33,65 @@ pub const MAX_CALLS_PER_TURN: usize = 8;
 /// can answer from what it already has instead of the whole request failing.
 pub const MAX_SEARCHES: usize = 4;
 pub const MAX_FETCHES: usize = 4;
+
+/// Whole-run limits beside the round limit: wall-clock time (paused time excluded) and total tool
+/// calls. Time ends the run; calls are an ordinary tool result so the model can still answer.
+pub const MAX_SECONDS: u64 = 15 * 60;
+pub const MAX_TOOL_CALLS: usize = 60;
+
+/// Pause/stop switches for one run, bound to the thread that runs it (a background agent). The
+/// loop checks them between rounds, so a stop lands after the call in flight, never mid-click.
+#[derive(Default)]
+pub struct Control {
+    pub stop: AtomicBool,
+    pub pause: AtomicBool,
+}
+
+thread_local! {
+    static CONTROL: RefCell<Option<Arc<Control>>> = const { RefCell::new(None) };
+}
+
+pub fn bind(control: Arc<Control>) {
+    CONTROL.with(|slot| *slot.borrow_mut() = Some(control));
+}
+
+pub fn current_control() -> Option<Arc<Control>> {
+    CONTROL.with(|slot| slot.borrow().clone())
+}
+
+/// Tools that act on the one shared screen, mouse, keyboard, browser window or shell. A step
+/// running beside others on this thread must not touch them.
+const SERIAL_ONLY: &[&str] = &["computer", "type_into_field", "browser", "terminal", "draw"];
+
+thread_local! {
+    static RESTRICTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as one of several parallel steps: the serial-only tools are withheld.
+pub fn restrict() {
+    RESTRICTED.with(|flag| flag.set(true));
+}
+
+/// Runs between rounds: waits out a pause, then fails the run on stop or on the time limit.
+fn gate(control: Option<&Control>, started: &mut Instant, interrupted: bool) -> Result<(), String> {
+    if let Some(control) = control {
+        let paused_at = Instant::now();
+        while control.pause.load(Ordering::Acquire) && !control.stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        *started += paused_at.elapsed();
+        if control.stop.load(Ordering::Acquire) {
+            return Err("Stopped by you.".into());
+        }
+    }
+    if interrupted {
+        return Err("Stopped by Esc.".into());
+    }
+    if started.elapsed() > Duration::from_secs(MAX_SECONDS) {
+        return Err(format!("Nova stopped after {} minutes. Ask for a smaller piece.", MAX_SECONDS / 60));
+    }
+    Ok(())
+}
 
 /// What the loop needs from the outside world: a progress line per tool call, the user's answer
 /// to a confirmation, and the app handle the screen tools need. `None` hooks fail closed — a
@@ -61,13 +126,30 @@ pub struct TurnRequest<'a> {
     pub image: Option<&'a Image>,
 }
 
-/// Runs the agent loop to completion and returns the final text.
+/// Runs the agent loop to completion and returns the final text, leaving an audit trace.
 pub fn run(
     settings: &Settings,
     input: TurnRequest<'_>,
     brain: Option<&Brain>,
     hooks: &Hooks,
     delta: &dyn Fn(&str),
+) -> Result<String, String> {
+    let trace = Trace::start(hooks.app, input.user);
+    let result = run_traced(settings, input, brain, hooks, delta, &trace);
+    match &result {
+        Ok(text) => trace.event("end", json!({ "ok": true, "chars": text.chars().count() })),
+        Err(error) => trace.event("end", json!({ "ok": false, "error": error })),
+    }
+    result
+}
+
+fn run_traced(
+    settings: &Settings,
+    input: TurnRequest<'_>,
+    brain: Option<&Brain>,
+    hooks: &Hooks,
+    delta: &dyn Fn(&str),
+    trace: &Trace,
 ) -> Result<String, String> {
     let allow_actions = settings.allow_actions;
     let skip_allow = allow_actions && settings.skip_allow;
@@ -76,7 +158,11 @@ pub fn run(
     crate::computer::begin_run();
     // Lite mode trims tools for small local models only; the cloud always gets the full set.
     let lite = settings.lite_mode && settings.provider == Provider::Ollama;
-    let specs = tools::specs(brain, allow_actions, lite);
+    let restricted = RESTRICTED.with(Cell::get);
+    let specs: Vec<_> = tools::specs(brain, allow_actions, lite)
+        .into_iter()
+        .filter(|spec| !(restricted && SERIAL_ONLY.contains(&spec.name)))
+        .collect();
     let on_tool = hooks.on_tool.unwrap_or(&|_, _| {});
     let confirm = hooks.confirm.unwrap_or(&|_, _| false);
 
@@ -107,8 +193,28 @@ pub fn run(
     // on-screen text the screenshot tool also returns.
     let mut vision = true;
     let mut image_messages: Vec<usize> = Vec::new();
+    let control = CONTROL.with(|slot| slot.borrow().clone());
+    let mut started = Instant::now();
+    let mut total_calls = 0usize;
 
     for round in 0..MAX_TURNS {
+        // Esc stops the foreground loop; a background agent is stopped from its own button.
+        #[cfg(windows)]
+        let interrupted = !hooks.background && crate::computer::interrupted();
+        #[cfg(not(windows))]
+        let interrupted = false;
+        gate(control.as_deref(), &mut started, interrupted)?;
+        trace.event("round", json!({ "round": round }));
+        let handoff = |transcript: &str| {
+            llm::extract_content(&llm::send(llm::build_request(settings, crate::compaction::SYSTEM, transcript))?)
+        };
+        if let Some((dropped, at)) = crate::compaction::compact(&mut messages, &handoff) {
+            // Only screenshots after the handoff are still ours to strip if the model refuses images.
+            image_messages = (at + 1..messages.as_array().map_or(0, Vec::len))
+                .filter(|&i| crate::compaction::has_image(&messages[i]))
+                .collect();
+            trace.event("compact", json!({ "dropped": dropped }));
+        }
         if round > 0 {
             delta("\n\n");
         }
@@ -165,7 +271,21 @@ pub fn run(
         for (position, call) in turn.calls.iter().enumerate() {
             let summary = summarize(&call.name, &call.arguments);
             on_tool(&call.name, &summary);
-            let outcome = if position >= MAX_CALLS_PER_TURN {
+            let call_started = Instant::now();
+            total_calls += 1;
+            let outcome = if total_calls > MAX_TOOL_CALLS {
+                tools::Outcome {
+                    image: None,
+                    content: format!(
+                        "Tool budget reached for this run ({MAX_TOOL_CALLS} calls). Answer from what you already have, or tell the user what is left."
+                    ),
+                }
+            } else if restricted && SERIAL_ONLY.contains(&call.name.as_str()) {
+                tools::Outcome {
+                    image: None,
+                    content: format!("{} can't be used while steps run in parallel. Say what you would need and finish what you can without it.", call.name),
+                }
+            } else if position >= MAX_CALLS_PER_TURN {
                 tools::Outcome {
                     image: None,
                     content: format!(
@@ -179,7 +299,7 @@ pub fn run(
                         "Web tool budget reached for this answer ({MAX_SEARCHES} searches and {MAX_FETCHES} page reads). Answer from what you already have, or tell the user what is missing."
                     ),
                 }
-            } else if call.name.starts_with("mcp__") {
+            } else if call.name.starts_with("mcp_") {
                 tools::mcp_tool(&settings.connections, &call.name, &call.arguments, allow_actions, skip_allow,
                     &|ask_summary: &str, detail: &str| confirm(ask_summary, detail))
             } else {
@@ -193,6 +313,13 @@ pub fn run(
                     &|ask_summary: &str, detail: &str| confirm(ask_summary, detail),
                 )
             };
+            trace.event("tool", json!({
+                "tool": call.name,
+                "summary": summary,
+                "ms": call_started.elapsed().as_millis() as u64,
+                "image": outcome.image.is_some(),
+                "result": outcome.content.chars().take(400).collect::<String>(),
+            }));
             #[cfg(windows)]
             crate::receipts::record(hooks.app, &call.name, &summary, &outcome.content,
                 outcome.image.as_ref().map(|image| image.data.as_str()), hooks.background);
@@ -411,6 +538,15 @@ fn summarize(name: &str, arguments: &serde_json::Value) -> String {
                 .get("id")
                 .and_then(|value| value.as_str())
                 .unwrap_or_default()
+        ),
+        "terminal" => arguments
+            .get("command")
+            .and_then(|value| value.as_str())
+            .map(|command| format!("in the shell: {}", command.split_whitespace().take(4).collect::<Vec<_>>().join(" ")))
+            .unwrap_or_else(|| "restarting the shell".into()),
+        "browser" => format!(
+            "browser {}",
+            arguments.get("action").and_then(|value| value.as_str()).unwrap_or("action")
         ),
         "screenshot" => "looking at the screen".into(),
         "draw" => "marking the screen".into(),
@@ -781,6 +917,28 @@ data: [DONE]
             },
         );
         assert_eq!(messages[1]["images"][0], image.data);
+    }
+
+    #[test]
+    fn the_gate_stops_on_stop_esc_and_time_but_waits_out_a_pause() {
+        let control = Arc::new(Control::default());
+        let mut started = Instant::now();
+        assert!(gate(Some(&control), &mut started, false).is_ok());
+        assert_eq!(gate(Some(&control), &mut started, true).unwrap_err(), "Stopped by Esc.");
+        let mut late = Instant::now() - Duration::from_secs(MAX_SECONDS + 1);
+        assert!(gate(None, &mut late, false).unwrap_err().contains("minutes"));
+        control.pause.store(true, Ordering::Release);
+        let waiter = control.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            waiter.pause.store(false, Ordering::Release);
+        });
+        let before = Instant::now();
+        assert!(gate(Some(&control), &mut started, false).is_ok());
+        assert!(before.elapsed() >= Duration::from_millis(250));
+        handle.join().unwrap();
+        control.stop.store(true, Ordering::Release);
+        assert_eq!(gate(Some(&control), &mut started, false).unwrap_err(), "Stopped by you.");
     }
 
     #[test]

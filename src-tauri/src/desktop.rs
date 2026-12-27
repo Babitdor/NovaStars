@@ -1412,10 +1412,12 @@ pub fn search_text(text: String) -> Result<(), String> {
     // Long highlighted text is prepared into a bounded query instead of refused: the smart
     // normalizer keeps the leading sentence(s) that fit, so the user never has to shorten by hand.
     let query = crate::web::normalize_query(&text).map_err(|_| "Select some text to search for.".to_string())?;
-    let url: Vec<u16> = format!("https://duckduckgo.com/?q={}", encode_query(&query))
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    open_url(&format!("https://duckduckgo.com/?q={}", encode_query(&query)))
+}
+
+/// Opens a link in the default browser.
+pub fn open_url(url: &str) -> Result<(), String> {
+    let url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     let result = unsafe {
         ShellExecuteW(
             None,
